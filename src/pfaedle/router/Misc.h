@@ -122,6 +122,22 @@ inline MOTs motISect(const MOTs& a, const MOTs& b) {
   return ret;
 }
 
+// FlowRide/SNCF marker: trips whose id contains ":CTE:" are TER coach
+// (road) services even though their route is declared as a rail type in
+// the feed. They must be matched on the road network, not on the rail
+// network. The effective type is therefore COACH for those trips, and the
+// declared route type otherwise. As pfaedle's default configuration groups
+// bus and coach into a single mot, such trips are naturally excluded from
+// the rail pass and included in the bus/coach pass.
+template <typename TripT>
+inline Route::TYPE effectiveRouteType(const TripT& trip) {
+  static const std::string COACH_TRIP_ID_MARKER = ":CTE:";
+  if (trip.getId().find(COACH_TRIP_ID_MARKER) != std::string::npos) {
+    return Route::TYPE::COACH;
+  }
+  return trip.getRoute()->getType();
+}
+
 // _____________________________________________________________________________
 inline pfaedle::router::FeedStops writeMotStops(const pfaedle::gtfs::Feed* feed,
                                                 const MOTs mots,
@@ -129,7 +145,7 @@ inline pfaedle::router::FeedStops writeMotStops(const pfaedle::gtfs::Feed* feed,
   pfaedle::router::FeedStops ret;
   for (auto t : feed->getTrips()) {
     if (!tid.empty() && t.getId() != tid) continue;
-    if (mots.count(t.getRoute()->getType())) {
+    if (mots.count(effectiveRouteType(t))) {
       for (auto st : t.getStopTimes()) {
         // if the station has type STATION_ENTRANCE, use the parent
         // station for routing. Normally, this should not occur, as
