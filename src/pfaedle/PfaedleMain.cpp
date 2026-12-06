@@ -266,7 +266,8 @@ int main(int argc, char** argv) {
     std::string filePost;
     auto usedMots = pfaedle::router::motISect(motCfg.mots, cmdCfgMots);
     if (!usedMots.size()) continue;
-    if (singleTrip && !usedMots.count(singleTrip->getRoute()->getType()))
+    if (singleTrip &&
+        !usedMots.count(pfaedle::router::effectiveRouteType(*singleTrip)))
       continue;
     if (motCfgReader.getConfigs().size() > 1)
       filePost = getFileNameMotStr(usedMots);

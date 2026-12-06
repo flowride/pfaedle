@@ -412,8 +412,8 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
 
     // write the colors of trips we won't touch, but whose route we might
     if (t.getStopTimes().size() < 2) continue;
-    if (!_mots.count(t.getRoute()->getType()) ||
-        !_motCfg.mots.count(t.getRoute()->getType()))
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
       continue;
 
     if (!t.getShape().empty() && !_cfg.dropShapes) {
@@ -671,7 +671,7 @@ void ShapeBuilder::getGtfsBox(const Feed* feed, const MOTs& mots,
     if (tid.empty() && !t.getShape().empty() && !dropShapes) continue;
     if (t.getStopTimes().size() < 2) continue;
 
-    if (mots.count(t.getRoute()->getType())) {
+    if (mots.count(effectiveRouteType(t))) {
       DBox cur;
       for (size_t i = 0; i < t.getStopTimes().size(); i++) {
         // skip outliers
@@ -874,8 +874,8 @@ TripForests ShapeBuilder::clusterTrips(Feed* f, MOTs mots) {
   for (auto& trip : f->getTrips()) {
     if (!_cfg.dropShapes && !trip.getShape().empty()) continue;
     if (trip.getStopTimes().size() < 2) continue;
-    if (!mots.count(trip.getRoute()->getType()) ||
-        !_motCfg.mots.count(trip.getRoute()->getType()))
+    if (!mots.count(effectiveRouteType(trip)) ||
+        !_motCfg.mots.count(effectiveRouteType(trip)))
       continue;
 
     // important: we are building the routing attributes here, so a
