@@ -19,12 +19,19 @@ struct Stats {
         numTries(0),
         numTrieLeafs(0),
         solveTime(0),
-        dijkstraIters(0) {}
+        dijkstraIters(0),
+        totalHops(0),
+        straightLineHops(0) {}
   size_t totNumTrips;
   size_t numTries;
   size_t numTrieLeafs;
   double solveTime;
   size_t dijkstraIters;
+  // total number of inter-stop hops processed and number of hops for which
+  // no network path was found (straight-line fallback); a high ratio
+  // indicates matching quality problems
+  size_t totalHops;
+  size_t straightLineHops;
 };
 
 inline Stats operator+ (const Stats& c1, const Stats& c2) {
@@ -34,6 +41,8 @@ inline Stats operator+ (const Stats& c1, const Stats& c2) {
   ret.numTrieLeafs += c2.numTrieLeafs;
   ret.solveTime += c2.solveTime;
   ret.dijkstraIters += c2.dijkstraIters;
+  ret.totalHops += c2.totalHops;
+  ret.straightLineHops += c2.straightLineHops;
   return ret;
 }
 

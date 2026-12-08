@@ -5,6 +5,7 @@
 #ifndef PFAEDLE_ROUTER_SHAPEBUILDER_H_
 #define PFAEDLE_ROUTER_SHAPEBUILDER_H_
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <set>
@@ -71,6 +72,11 @@ class ShapeBuilder {
   EdgeListHops shapeify(pfaedle::gtfs::Trip* trip);
 
   const trgraph::Graph* getGraph() const;
+
+  // number of inter-stop hops for which no network path was found and a
+  // straight line was used as fallback, and total number of hops processed
+  size_t getStraightLineHops() const { return _straightLineHops; }
+  size_t getTotalHops() const { return _totalHops; }
 
   static void getGtfsBox(const pfaedle::gtfs::Feed* feed, const MOTs& mots,
                          const std::string& tid, bool dropShapes,
@@ -167,6 +173,10 @@ class ShapeBuilder {
 
   pfaedle::trgraph::EdgeGrid _eGrid;
   pfaedle::trgraph::NodeGrid _nGrid;
+
+  // quality counters, written from worker threads during geometry assembly
+  mutable std::atomic<size_t> _straightLineHops{0};
+  mutable std::atomic<size_t> _totalHops{0};
 };
 
 }  // namespace router

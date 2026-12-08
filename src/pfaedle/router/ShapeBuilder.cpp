@@ -488,6 +488,15 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   }
 
   stats.dijkstraIters = EDijkstra::ITERS;
+  stats.totalHops = _totalHops.load();
+  stats.straightLineHops = _straightLineHops.load();
+
+  if (stats.totalHops > 0) {
+    double ratio = (stats.straightLineHops * 100.0) / stats.totalHops;
+    LOG(INFO) << "Straight-line fallback hops: " << stats.straightLineHops
+              << " / " << stats.totalHops << " (" << std::fixed
+              << std::setprecision(2) << ratio << "%)";
+  }
 
   return stats;
 }
@@ -983,10 +992,13 @@ std::vector<LINE> ShapeBuilder::getGeom(const EdgeListHops& hops,
                                         Trip* t, size_t numOthers) const {
   std::vector<LINE> ret;
 
+  _totalHops += hops.size();
+
   for (size_t i = hops.size(); i > 0; i--) {
     const auto& hop = hops[i - 1];
     if (!hop.start || !hop.end) {
       // no hop was found, use the fallback geometry
+      _straightLineHops++;
 
       if (_cfg.verbosity) {
         const auto stopFr = t->getStopTimes()[hops.size() - i].getStop();

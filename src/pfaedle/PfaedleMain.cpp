@@ -428,6 +428,8 @@ int main(int argc, char** argv) {
              {"num_nodes_tot", numNodesTot},
              {"num_edges_tot", numEdgesTot},
              {"num_tries", stats.numTries},
+             {"total_hops", stats.totalHops},
+             {"straightline_hops", stats.straightLineHops},
              {"num_trie_leafs", stats.numTrieLeafs},
              {"dijkstra_iters", stats.dijkstraIters},
              {"time_solve", stats.solveTime},
@@ -438,7 +440,8 @@ int main(int argc, char** argv) {
              {"peak-memory-bytes", static_cast<size_t>(util::getPeakRSS())}}}};
 
     std::ofstream ofs;
-    ofs.open(cfg.dbgOutputPath + "/stats.json");
+    ofs.open(cfg.statsJsonPath.empty() ? cfg.dbgOutputPath + "/stats.json"
+                                       : cfg.statsJsonPath);
     util::json::Writer wr(&ofs, 10, true);
     wr.val(jsonStats);
     wr.closeAll();
@@ -448,7 +451,7 @@ int main(int argc, char** argv) {
     try {
       LOG(INFO) << "Writing output GTFS to " << cfg.outputPath << " ...";
       pfaedle::gtfs::Writer w;
-      w.write(&gtfs[0], cfg.outputPath);
+      w.write(&gtfs[0], cfg.outputPath, cfg.simplifyTolerance);
     } catch (const ad::cppgtfs::WriterException& ex) {
       LOG(ERROR) << "Could not write output GTFS feed, reason was:";
       std::cerr << ex.what() << std::endl;
