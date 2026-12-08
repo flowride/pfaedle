@@ -1269,9 +1269,12 @@ void ShapeBuilder::shapeWorker(
         }
 
         // pass 2: re-route with validated relation bias active, keep only
-        // strictly improved leaves
+        // strictly improved leaves. A fresh hop cache is mandatory here:
+        // the cache keys edge pairs only, so reusing the pass-1 cache would
+        // return neutral routing costs and make this pass a no-op.
         if (anyDegraded) {
-          auto hops2 = shapeify(trie, hopCache, 0);
+          HopCache pass2Cache;
+          auto hops2 = shapeify(trie, &pass2Cache, 0);
           for (const auto& hp : hops) {
             auto it2 = hops2.find(hp.first);
             if (it2 == hops2.end()) continue;
