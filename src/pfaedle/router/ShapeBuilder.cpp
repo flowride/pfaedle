@@ -345,14 +345,16 @@ std::pair<std::vector<LINE>, Stats> ShapeBuilder::shapeL(Trip* trip) {
 // _____________________________________________________________________________
 std::map<size_t, pfaedle::router::EdgeListHops> ShapeBuilder::route(
     const TripTrie<pfaedle::gtfs::Trip>* trie, const EdgeCandMap& ecm,
-    HopCache* hopCache) const {
-  return _router->route(trie, ecm, _motCfg.routingOpts, *_restr, hopCache,
-                        _cfg.noFastHops);
+    HopCache* hopCache, const router::RoutingOpts* rOptsOverride) const {
+  return _router->route(trie, ecm,
+                        rOptsOverride ? *rOptsOverride : _motCfg.routingOpts,
+                        *_restr, hopCache, _cfg.noFastHops);
 }
 
 // _____________________________________________________________________________
 std::map<size_t, EdgeListHops> ShapeBuilder::shapeify(
-    const TripTrie<pfaedle::gtfs::Trip>* trie, HopCache* hopCache) const {
+    const TripTrie<pfaedle::gtfs::Trip>* trie, HopCache* hopCache,
+    const router::RoutingOpts* rOptsOverride) const {
   LOG(VDEBUG) << "Map-matching trie " << trie;
 
   assert(trie->getNdTrips().size());
@@ -361,7 +363,7 @@ std::map<size_t, EdgeListHops> ShapeBuilder::shapeify(
 
   std::map<size_t, EdgeListHops> ret;
 
-  const auto& routes = route(trie, getECM(trie), hopCache);
+  const auto& routes = route(trie, getECM(trie), hopCache, rOptsOverride);
 
   for (const auto& route : routes) {
     ret[route.first] = route.second;
@@ -524,6 +526,8 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   stats.refRejectedOsmfit = _refRejectedOsmfit;
   stats.inputShapesDropped = _inputShapesDropped;
   stats.relationsRejected = _relationsRejected;
+  stats.pass2Retried = _pass2Retried.load();
+  stats.pass2Improved = _pass2Improved.load();
 
   if (stats.totalHops > 0) {
     double ratio = (stats.straightLineHops * 100.0) / stats.totalHops;
@@ -1240,7 +1244,49 @@ void ShapeBuilder::shapeWorker(
 
     for (size_t i = 0; i < forest.size(); i++) {
       const TripTrie<pfaedle::gtfs::Trip>* trie = &(forest[i]);
-      const auto& hops = shapeify(trie, hopCache);
+
+      std::map<size_t, EdgeListHops> hops;
+
+      if (_motCfg.routingOpts.relationsMode == "fallback") {
+        // pass 1: neutral routing without any relation-derived bias
+        router::RoutingOpts neutral = _motCfg.routingOpts;
+        neutral.lineUnmatchedPunishFact = 1;
+        neutral.lineNameFromUnmatchedPunishFact = 1;
+        neutral.lineNameToUnmatchedPunishFact = 1;
+        hops = shapeify(trie, hopCache, &neutral);
+
+        // evaluate leaves: straight-line hops or an average detour ratio
+        // above 3 mark the leaf as degraded
+        bool anyDegraded = false;
+        std::map<size_t, std::pair<size_t, double>> quality1;
+        for (const auto& hp : hops) {
+          auto q = hopQuality(hp.second);
+          quality1[hp.first] = q;
+          if (q.first > 0 ||
+              (!hp.second.empty() && q.second / hp.second.size() > 3.0)) {
+            anyDegraded = true;
+          }
+        }
+
+        // pass 2: re-route with validated relation bias active, keep only
+        // strictly improved leaves
+        if (anyDegraded) {
+          auto hops2 = shapeify(trie, hopCache, 0);
+          for (const auto& hp : hops) {
+            auto it2 = hops2.find(hp.first);
+            if (it2 == hops2.end()) continue;
+            auto q1 = quality1[hp.first];
+            auto q2 = hopQuality(it2->second);
+            if (q2 < q1) {
+              hops[hp.first] = it2->second;
+              _pass2Improved++;
+            }
+          }
+          _pass2Retried++;
+        }
+      } else {
+        hops = shapeify(trie, hopCache, 0);
+      }
 
       for (const auto& leaf : trie->getNdTrips()) {
         std::vector<float> distances;
@@ -1577,6 +1623,23 @@ size_t ShapeBuilder::matchRefShapes() {
 
 // _____________________________________________________________________________
 size_t ShapeBuilder::validateRelations() {
+  if (_motCfg.routingOpts.relationsMode == "never") {
+    // relations are dropped unconditionally for this mode
+    size_t removed = 0;
+    for (auto* n : _g->getNds()) {
+      for (auto* e : n->getAdjListOut()) {
+        std::vector<const trgraph::TransitEdgeLine*> lines;
+        for (const auto* l : e->pl().getLines()) lines.push_back(l);
+        for (const auto* l : lines) e->pl().removeLine(l);
+        if (!lines.empty()) removed++;
+      }
+    }
+    if (removed)
+      LOG(INFO) << "relations_mode=never: dropped all line annotations ("
+                << removed << " edges affected)";
+    return 0;
+  }
+
   // collect deduplicated GTFS stop position sequences per normalized line
   // name — the ground truth a healthy relation must serve
   std::unordered_map<std::string,
@@ -1697,4 +1760,28 @@ size_t ShapeBuilder::validateRelations() {
   }
 
   return invalid.size();
+}
+
+// _____________________________________________________________________________
+std::pair<size_t, double> ShapeBuilder::hopQuality(const EdgeListHops& hops) {
+  // lower is better: straight-line hops dominate, then detour ratio.
+  // The detour of a hop is approximated as the summed edge lengths divided
+  // by the orthodromic stop distance, ignoring on-edge progress trims.
+  size_t straight = 0;
+  double detourSum = 0;
+  for (const auto& hop : hops) {
+    if (!hop.start || !hop.end) {
+      straight++;
+      continue;
+    }
+    double edgeLen = 0;
+    for (const auto* e : hop.edges) edgeLen += e->pl().getLength();
+    double direct =
+        util::geo::haversine(hop.pointStart.getY(), hop.pointStart.getX(),
+                             hop.pointEnd.getY(), hop.pointEnd.getX());
+    double ratio = direct > 1 ? edgeLen / direct : 1.0;
+    if (ratio > 1e6) ratio = 1e6;  // guard against degenerate hops
+    detourSum += ratio;
+  }
+  return {straight, detourSum};
 }

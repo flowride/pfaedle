@@ -422,6 +422,16 @@ void MotConfigReader::parse(const std::vector<std::string>& paths,
       // default already set above
     }
 
+    if (p.hasKey(secStr, "routing_relations_mode")) {
+      auto mode = p.getStr(secStr, "routing_relations_mode");
+      if (mode != "always" && mode != "fallback" && mode != "never") {
+        LOG(WARN) << "Unknown routing_relations_mode '" << mode
+                  << "', using 'always'";
+        mode = "always";
+      }
+      cfg.routingOpts.relationsMode = mode;
+    }
+
     // store this at two places, as we are writing the punishment into the graph
     cfg.osmBuildOpts.noLinesPunishFact = cfg.routingOpts.noLinesPunishFact;
 

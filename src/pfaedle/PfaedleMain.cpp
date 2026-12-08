@@ -443,6 +443,8 @@ int main(int argc, char** argv) {
              {"ref_rejected_osmfit", stats.refRejectedOsmfit},
              {"input_shapes_dropped", stats.inputShapesDropped},
              {"relations_rejected", stats.relationsRejected},
+             {"pass2_retried", stats.pass2Retried},
+             {"pass2_improved", stats.pass2Improved},
              {"num_trie_leafs", stats.numTrieLeafs},
              {"dijkstra_iters", stats.dijkstraIters},
              {"time_solve", stats.solveTime},

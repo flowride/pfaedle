@@ -46,6 +46,10 @@ struct RoutingOpts {
         turnRestrCost(0),
         popReachEdge(true),
         noSelfHops(true) {}
+  // relation usage policy per mode: "always" (legacy), "never" (annotations
+  // dropped before routing), "fallback" (neutral pass first, biased re-route
+  // only for degraded trips)
+  std::string relationsMode = "always";
   uint32_t fullTurnPunishFac;
   double fullTurnAngle;
   double lineUnmatchedPunishFact;

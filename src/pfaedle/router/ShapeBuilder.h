@@ -72,7 +72,13 @@ class ShapeBuilder {
   std::pair<std::vector<LINE>, Stats> shapeL(pfaedle::gtfs::Trip* trip);
 
   std::map<size_t, EdgeListHops> shapeify(
-      const TripTrie<pfaedle::gtfs::Trip>* trie, HopCache* hopCache) const;
+      const TripTrie<pfaedle::gtfs::Trip>* trie, HopCache* hopCache,
+      const router::RoutingOpts* rOptsOverride = 0) const;
+
+  // quality ordering for a leaf's hops: straight-line hops first, then
+  // summed detour ratio; lower is better. Used to compare neutral-pass and
+  // relations-pass results in fallback mode.
+  static std::pair<size_t, double> hopQuality(const EdgeListHops& hops);
   EdgeListHops shapeify(pfaedle::gtfs::Trip* trip);
 
   const trgraph::Graph* getGraph() const;
@@ -132,7 +138,7 @@ class ShapeBuilder {
   const router::RoutingAttrs& getRAttrs(const pfaedle::gtfs::Trip* trip);
   std::map<size_t, router::EdgeListHops> route(
       const TripTrie<pfaedle::gtfs::Trip>* trie, const EdgeCandMap& ecm,
-      HopCache* hopCache) const;
+      HopCache* hopCache, const router::RoutingOpts* rOptsOverride = 0) const;
   double emWeight(double mDist) const;
 
   void buildCandCache(const TripForests& clusters);
@@ -211,6 +217,8 @@ class ShapeBuilder {
   size_t _refRejectedOsmfit{0};
   size_t _inputShapesDropped{0};
   size_t _relationsRejected{0};
+  mutable std::atomic<size_t> _pass2Retried{0};
+  mutable std::atomic<size_t> _pass2Improved{0};
 };
 
 }  // namespace router
