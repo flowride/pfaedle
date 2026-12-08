@@ -100,6 +100,15 @@ void EdgePL::addLine(const TransitEdgeLine* l) {
 }
 
 // _____________________________________________________________________________
+void EdgePL::removeLine(const TransitEdgeLine* l) {
+  auto lb = std::lower_bound(_lines.begin(), _lines.end(), l);
+  if (lb != _lines.end() && *lb == l) {
+    _lines.erase(lb);
+    unRefTLine(l);
+  }
+}
+
+// _____________________________________________________________________________
 void EdgePL::addLines(const std::vector<TransitEdgeLine*>& l) {
   for (auto line : l) addLine(line);
 }

@@ -442,6 +442,7 @@ int main(int argc, char** argv) {
              {"ref_rejected_geom", stats.refRejectedGeom},
              {"ref_rejected_osmfit", stats.refRejectedOsmfit},
              {"input_shapes_dropped", stats.inputShapesDropped},
+             {"relations_rejected", stats.relationsRejected},
              {"num_trie_leafs", stats.numTrieLeafs},
              {"dijkstra_iters", stats.dijkstraIters},
              {"time_solve", stats.solveTime},

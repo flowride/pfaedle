@@ -46,7 +46,9 @@ struct Config {
         validateInputShapes(true),
         osmFitMinCoverage(0.90),
         osmFitMaxGap(200.0),
-        osmFitMaxDist(25.0) {}
+        osmFitMaxDist(25.0),
+        relationMinStopCoverage(0.7),
+        relationValidateRadius(150.0) {}
   // paths to reference GTFS feeds (zip or directory) whose shapes are used
   // with priority if they pass stop-sequence and OSM-fit validation
   std::vector<std::string> refShapePaths;
@@ -65,6 +67,12 @@ struct Config {
   double osmFitMinCoverage;
   double osmFitMaxGap;
   double osmFitMaxDist;
+  // relation validation: minimum fraction of a GTFS line's stops projecting
+  // within relationValidateRadius meters of the relation footprint; below
+  // this the relation is considered outdated and its line annotations are
+  // dropped from the network
+  double relationMinStopCoverage;
+  double relationValidateRadius;
   std::string dbgOutputPath;
   std::string solveMethod;
   std::string shapeTripId;

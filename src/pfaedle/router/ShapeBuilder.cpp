@@ -401,6 +401,14 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
                 << " outdated input shape(s) failing OSM-fit validation";
     _inputShapesDropped = dropped;
   }
+  {
+    size_t rejected = validateRelations();
+    if (rejected)
+      LOG(INFO) << "Dropped annotations of " << rejected
+                << " outdated OSM relation line(s) failing GTFS stop "
+                   "coherence validation";
+    _relationsRejected = rejected;
+  }
   if (_refShapes && !_refShapes->empty()) {
     size_t matched = matchRefShapes();
     LOG(INFO) << "Reference shapes: matched " << matched << " trips ("
@@ -515,6 +523,7 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   stats.refRejectedGeom = _refRejectedGeom;
   stats.refRejectedOsmfit = _refRejectedOsmfit;
   stats.inputShapesDropped = _inputShapesDropped;
+  stats.relationsRejected = _relationsRejected;
 
   if (stats.totalHops > 0) {
     double ratio = (stats.straightLineHops * 100.0) / stats.totalHops;
@@ -1564,4 +1573,128 @@ size_t ShapeBuilder::matchRefShapes() {
   }
 
   return _refMatchedTrips;
+}
+
+// _____________________________________________________________________________
+size_t ShapeBuilder::validateRelations() {
+  // collect deduplicated GTFS stop position sequences per normalized line
+  // name — the ground truth a healthy relation must serve
+  std::unordered_map<std::string,
+                     std::vector<std::vector<pfaedle::router::refmatch::LatLng>>>
+      patternsByName;
+  std::set<std::string> seen;
+  for (auto& t : _feed->getTrips()) {
+    if (t.getStopTimes().size() < 2) continue;
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
+      continue;
+
+    const auto& rAttrs = getRAttrs(&t);
+    std::string key = rAttrs.shortName + "|";
+    for (const auto& st : t.getStopTimes()) {
+      key += st.getStop()->getId();
+      key += ',';
+    }
+    if (!seen.insert(key).second) continue;
+
+    std::vector<pfaedle::router::refmatch::LatLng> coords;
+    for (const auto& st : t.getStopTimes()) {
+      coords.push_back({st.getStop()->getLat(), st.getStop()->getLng()});
+    }
+    patternsByName[rAttrs.shortName].push_back(std::move(coords));
+  }
+
+  // collect the network footprint of each relation line annotation
+  std::unordered_map<const trgraph::TransitEdgeLine*,
+                     std::vector<const trgraph::Edge*>>
+      footprints;
+  for (auto* n : _g->getNds()) {
+    for (auto* e : n->getAdjListOut()) {
+      for (const auto* l : e->pl().getLines()) {
+        footprints[l].push_back(e);
+      }
+    }
+  }
+  if (footprints.empty()) return 0;
+
+  // validate each line against the GTFS stop sequences of the same name;
+  // lines without GTFS evidence are kept as-is (nothing to judge them by).
+  // Coverage is evaluated per pattern variant and the best value is kept,
+  // so partial feeds and legitimate variants do not cause false rejection.
+  std::set<const trgraph::TransitEdgeLine*> invalid;
+  const double radiusM = _cfg.relationValidateRadius;
+
+  for (const auto& fp : footprints) {
+    const auto* line = fp.first;
+    if (line->shortName.empty()) continue;
+    auto patIt = patternsByName.find(line->shortName);
+    if (patIt == patternsByName.end()) continue;
+
+    // deduplicated geometry list + rough bounding box for fast rejection
+    std::vector<const LINE*> geoms;
+    {
+      std::set<const LINE*> seenGeom;
+      for (const auto* e : fp.second) {
+        const LINE* g = e->pl().getGeom();
+        if (g && g->size() > 1 && seenGeom.insert(g).second) geoms.push_back(g);
+      }
+    }
+    if (geoms.empty()) continue;
+
+    double bestCoverage = 0;
+    for (const auto& seq : patIt->second) {
+      size_t covered = 0;
+      for (const auto& stop : seq) {
+        bool hit = false;
+        for (const auto* g : geoms) {
+          // stop positions are lat/lng, geometries are POINT(x=lng,y=lat)
+          for (size_t i = 0; i + 1 < g->size(); i++) {
+            pfaedle::router::refmatch::LatLng a{(*g)[i].getY(),
+                                                (*g)[i].getX()};
+            pfaedle::router::refmatch::LatLng b{(*g)[i + 1].getY(),
+                                                (*g)[i + 1].getX()};
+            if (pfaedle::router::refmatch::pointSegDistM(stop, a, b) <=
+                radiusM) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit) break;
+        }
+        if (hit) covered++;
+      }
+      double cov = (covered * 1.0) / seq.size();
+      if (cov > bestCoverage) bestCoverage = cov;
+      if (bestCoverage >= _cfg.relationMinStopCoverage) break;
+    }
+
+    if (bestCoverage < _cfg.relationMinStopCoverage) {
+      invalid.insert(line);
+      LOG(INFO) << "Relation line '" << line->shortName << "' (" << line->fromStr
+                << " -> " << line->toStr << ") failed GTFS stop coherence "
+                << "(best coverage " << std::fixed << std::setprecision(2)
+                << bestCoverage << "), dropping its annotations";
+    }
+  }
+
+  if (invalid.empty()) return 0;
+
+  // drop invalid annotations from all edges (both directions)
+  size_t removedEdges = 0;
+  for (auto* n : _g->getNds()) {
+    for (auto* e : n->getAdjListOut()) {
+      bool touched = false;
+      for (const auto* l : invalid) {
+        // removal is a no-op when the line is not present
+        const auto& lines = e->pl().getLines();
+        if (std::find(lines.begin(), lines.end(), l) != lines.end()) {
+          e->pl().removeLine(l);
+          touched = true;
+        }
+      }
+      if (touched) removedEdges++;
+    }
+  }
+
+  return invalid.size();
 }

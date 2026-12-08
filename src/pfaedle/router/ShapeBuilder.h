@@ -172,6 +172,12 @@ class ShapeBuilder {
   // network and drops them from their trips if they do not fit
   size_t validateInputShapes();
 
+  // validates OSM relation line annotations against the GTFS stop
+  // sequences of the same line: a relation whose footprint does not cover
+  // the actual stops of its line is outdated (e.g. never updated after a
+  // service change) and its annotations are dropped from all edges
+  size_t validateRelations();
+
   // lazily built geometric coverage index over all graph edges
   const OsmFitValidator* osmFitValidator();
 
@@ -204,6 +210,7 @@ class ShapeBuilder {
   size_t _refRejectedGeom{0};
   size_t _refRejectedOsmfit{0};
   size_t _inputShapesDropped{0};
+  size_t _relationsRejected{0};
 };
 
 }  // namespace router
