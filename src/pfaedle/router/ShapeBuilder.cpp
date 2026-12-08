@@ -16,6 +16,7 @@
 #include "ad/cppgtfs/gtfs/Feed.h"
 #include "pfaedle/Def.h"
 #include "pfaedle/gtfs/Feed.h"
+#include "pfaedle/gtfs/InputShapeGeoms.h"
 #include "pfaedle/gtfs/StopTime.h"
 #include "pfaedle/osm/OsmBuilder.h"
 #include "pfaedle/router/ShapeBuilder.h"
@@ -39,6 +40,7 @@ using pfaedle::gtfs::Feed;
 using pfaedle::gtfs::StopTime;
 using pfaedle::gtfs::Trip;
 using pfaedle::osm::BBoxIdx;
+using pfaedle::router::OsmFitValidator;
 using pfaedle::router::EdgeCandGroup;
 using pfaedle::router::EdgeCandMap;
 using pfaedle::router::EdgeListHops;
@@ -65,7 +67,8 @@ ShapeBuilder::ShapeBuilder(
     pfaedle::trgraph::Graph* g, router::FeedStops* fStops,
     osm::Restrictor* restr,
     const pfaedle::statsimiclassifier::StatsimiClassifier* classifier,
-    router::Router* router, const config::Config& cfg)
+    router::Router* router, const config::Config& cfg,
+    const pfaedle::gtfs::RefShapes* refShapes)
     : _feed(feed),
       _mots(mots),
       _motCfg(motCfg),
@@ -75,7 +78,8 @@ ShapeBuilder::ShapeBuilder(
       _curShpCnt(0),
       _restr(restr),
       _classifier(classifier),
-      _router(router) {
+      _router(router),
+      _refShapes(refShapes) {
   pfaedle::osm::BBoxIdx box(cfg.boxPadding);
   ShapeBuilder::getGtfsBox(feed, mots, cfg.shapeTripId, cfg.dropShapes, &box,
                            _motCfg.osmBuildOpts.maxSpeed, 0, cfg.verbosity);
@@ -387,6 +391,23 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   Stats stats;
   EDijkstra::ITERS = 0;
 
+  // external-shape pre-pass: OSM-fit validation of input shapes (dropping
+  // outdated ones), then reference-shape matching. Matched trips receive a
+  // shape here and are excluded from clustering below automatically.
+  if (_cfg.validateInputShapes) {
+    size_t dropped = validateInputShapes();
+    if (dropped)
+      LOG(INFO) << "Dropped " << dropped
+                << " outdated input shape(s) failing OSM-fit validation";
+    _inputShapesDropped = dropped;
+  }
+  if (_refShapes && !_refShapes->empty()) {
+    size_t matched = matchRefShapes();
+    LOG(INFO) << "Reference shapes: matched " << matched << " trips ("
+              << _refRejectedGeom << " candidates rejected geometrically, "
+              << _refRejectedOsmfit << " rejected by OSM-fit)";
+  }
+
   T_START(cluster);
   LOG(DEBUG) << "Clustering trips...";
   const TripForests& forests = clusterTrips(_feed, _mots);
@@ -490,6 +511,10 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   stats.dijkstraIters = EDijkstra::ITERS;
   stats.totalHops = _totalHops.load();
   stats.straightLineHops = _straightLineHops.load();
+  stats.refMatchedTrips = _refMatchedTrips;
+  stats.refRejectedGeom = _refRejectedGeom;
+  stats.refRejectedOsmfit = _refRejectedOsmfit;
+  stats.inputShapesDropped = _inputShapesDropped;
 
   if (stats.totalHops > 0) {
     double ratio = (stats.straightLineHops * 100.0) / stats.totalHops;
@@ -1295,4 +1320,248 @@ double ShapeBuilder::emWeight(double mDist) const {
   }
 
   return mDist;
+}
+
+// _____________________________________________________________________________
+const OsmFitValidator* ShapeBuilder::osmFitValidator() {
+  if (!_osmFit) {
+    pfaedle::osm::BBoxIdx box(_cfg.boxPadding);
+    ShapeBuilder::getGtfsBox(_feed, _mots, _cfg.shapeTripId, _cfg.dropShapes,
+                             &box, _motCfg.osmBuildOpts.maxSpeed, 0,
+                             _cfg.verbosity);
+    _osmFit.reset(new OsmFitValidator(_g, _cfg.gridSize, box.getFullBox()));
+  }
+  return _osmFit.get();
+}
+
+// _____________________________________________________________________________
+size_t ShapeBuilder::validateInputShapes() {
+  // collect shape ids referenced by trips of this mot
+  std::set<std::string> ids;
+  for (auto& t : _feed->getTrips()) {
+    if (t.getShape().empty()) continue;
+    if (t.getStopTimes().size() < 2) continue;
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
+      continue;
+    ids.insert(t.getShape());
+  }
+  if (ids.empty()) return 0;
+
+  // parse input shapes.txt geometry, only for referenced ids; rows are
+  // re-ordered by shape_pt_sequence as file order is not guaranteed
+  auto raw = pfaedle::gtfs::readInputShapeGeoms(_feed->getPath(), ids);
+
+  // validate each shape once against the OSM network
+  std::unordered_map<std::string, bool> fits;
+  const OsmFitValidator* val = osmFitValidator();
+  for (const auto& id : ids) {
+    auto it = raw.find(id);
+    if (it == raw.end() || it->second.size() < 2) {
+      // shapes without geometry cannot fit anything anymore; treat as
+      // passing to preserve legacy behavior for exotic cases
+      fits[id] = true;
+      continue;
+    }
+    auto& pts = it->second;
+    std::sort(pts.begin(), pts.end(),
+              [](const std::pair<uint32_t, pfaedle::router::refmatch::LatLng>& a,
+                 const std::pair<uint32_t, pfaedle::router::refmatch::LatLng>& b) {
+                return a.first < b.first;
+              });
+    std::vector<pfaedle::router::refmatch::LatLng> geom;
+    geom.reserve(pts.size());
+    for (const auto& pt : pts) geom.push_back(pt.second);
+
+    auto res = val->validate(geom, _cfg.osmFitMaxDist, _cfg.osmFitMinCoverage,
+                             _cfg.osmFitMaxGap);
+    fits[id] = res.passed;
+    if (!res.passed) {
+      LOG(INFO) << "Input shape " << id << " failed OSM-fit validation "
+                << "(coverage " << std::fixed << std::setprecision(2)
+                << res.coverage << ", max gap " << res.maxGapMeters
+                << " m), dropping it";
+    }
+  }
+
+  // drop failing shapes from their trips so they get re-matched
+  size_t dropped = 0;
+  for (auto& t : _feed->getTrips()) {
+    if (t.getShape().empty()) continue;
+    if (t.getStopTimes().size() < 2) continue;
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
+      continue;
+    auto it = fits.find(t.getShape());
+    if (it != fits.end() && !it->second) {
+      t.setShape("");
+      dropped++;
+    }
+  }
+  return dropped;
+}
+
+// _____________________________________________________________________________
+size_t ShapeBuilder::matchRefShapes() {
+  // normalized index of reference patterns for this mode's line normalizer
+  const auto& lnormzer = _motCfg.osmBuildOpts.lineNormzer;
+  std::unordered_map<std::string, std::vector<const pfaedle::gtfs::RefPattern*>> idx;
+  for (const auto& kv : _refShapes->patternsByName()) {
+    for (const auto& pat : kv.second) {
+      idx[lnormzer.norm(pat.rawShortName)].push_back(&pat);
+    }
+  }
+
+  // group this mode's unshaped trips into deduplicated stop-sequence
+  // patterns, keyed by normalized line name + ordered stop ids
+  struct BasePattern {
+    std::vector<pfaedle::router::refmatch::LatLng> coords;
+    std::vector<Trip*> trips;
+    std::string normName;
+  };
+  std::map<std::string, BasePattern> patterns;
+
+  for (auto& t : _feed->getTrips()) {
+    if (!t.getShape().empty()) continue;
+    if (t.getStopTimes().size() < 2) continue;
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
+      continue;
+
+    const auto& rAttrs = getRAttrs(&t);
+    std::string key = rAttrs.shortName + "|";
+    for (const auto& st : t.getStopTimes()) {
+      key += st.getStop()->getId();
+      key += ',';
+    }
+
+    auto& pat = patterns[key];
+    if (pat.trips.empty()) {
+      pat.normName = rAttrs.shortName;
+      for (const auto& st : t.getStopTimes()) {
+        pat.coords.push_back(
+            {st.getStop()->getLat(), st.getStop()->getLng()});
+      }
+    }
+    pat.trips.push_back(&t);
+  }
+
+  // match each pattern against reference candidates
+  for (auto& kv : patterns) {
+    BasePattern& pat = kv.second;
+    auto idxIt = idx.find(pat.normName);
+    if (idxIt == idx.end()) continue;
+
+    // pre-filter: first stop within PREFILTER_FIRST_STOP_M of one of the
+    // first 3 stops of the candidate (fast rejection of wrong directions)
+    std::vector<std::pair<const pfaedle::gtfs::RefPattern*, pfaedle::router::refmatch::MatchScore>>
+        scored;
+    for (const auto* cand : idxIt->second) {
+      bool plausible = false;
+      for (size_t k = 0; k < std::min<size_t>(3, cand->stopCoords.size());
+           k++) {
+        if (pfaedle::router::refmatch::distM(pat.coords[0], cand->stopCoords[k]) <=
+            pfaedle::gtfs::RefShapes::PREFILTER_FIRST_STOP_M) {
+          plausible = true;
+          break;
+        }
+      }
+      if (!plausible) continue;
+
+      auto sc = pfaedle::router::refmatch::matchScore(pat.coords, cand->stopCoords,
+                                     pfaedle::gtfs::RefShapes::STOP_MATCH_RADIUS_M,
+                                     pfaedle::gtfs::RefShapes::LOOKAHEAD_STOPS);
+      if (sc.matched >= pfaedle::gtfs::RefShapes::MIN_MATCHED_STOPS &&
+          sc.dice >= pfaedle::gtfs::RefShapes::MIN_DICE) {
+        scored.push_back({cand, sc});
+      }
+    }
+    if (scored.empty()) continue;
+
+    // source order is priority: lower source index wins; within a source,
+    // higher dice then lower average distance
+    typedef std::pair<const pfaedle::gtfs::RefPattern*, pfaedle::router::refmatch::MatchScore>
+        ScoredCand;
+    std::sort(scored.begin(), scored.end(),
+              [](const ScoredCand& a, const ScoredCand& b) {
+                if (a.first->sourceIndex != b.first->sourceIndex)
+                  return a.first->sourceIndex < b.first->sourceIndex;
+                if (fabs(a.second.dice - b.second.dice) > 1e-9)
+                  return a.second.dice > b.second.dice;
+                return a.second.avgDist < b.second.avgDist;
+              });
+
+    // validate candidates geometrically, then against the OSM network;
+    // at most MAX_CANDIDATES_TO_VALIDATE validations per source
+    const pfaedle::gtfs::RefPattern* best = 0;
+    std::map<int, size_t> validationsPerSource;
+    for (const auto& c : scored) {
+      int src = c.first->sourceIndex;
+      if (validationsPerSource[src] >=
+          pfaedle::gtfs::RefShapes::MAX_CANDIDATES_TO_VALIDATE)
+        continue;
+      const auto* geom =
+          _refShapes->shapePoints(c.first->sourceIndex, c.first->shapeId);
+      if (!geom) continue;
+      validationsPerSource[src]++;
+
+      if (!pfaedle::router::refmatch::shapeCoversStops(
+              pat.coords, *geom, pfaedle::gtfs::RefShapes::SHAPE_VALIDATE_RADIUS_M)) {
+        _refRejectedGeom++;
+        continue;
+      }
+
+      // OSM is the geometric arbiter: a reference shape not fitting the
+      // current network is outdated and loses against OSM matching
+      auto fit = osmFitValidator()->validate(geom->size() ? *geom : *geom,
+                                             _cfg.osmFitMaxDist,
+                                             _cfg.osmFitMinCoverage,
+                                             _cfg.osmFitMaxGap);
+      if (!fit.passed) {
+        _refRejectedOsmfit++;
+        LOG(INFO) << "Reference shape " << c.first->shapeId
+                  << " (source " << src << ") failed OSM-fit (coverage "
+                  << std::fixed << std::setprecision(2) << fit.coverage
+                  << ", max gap " << fit.maxGapMeters << " m)";
+        continue;
+      }
+
+      best = c.first;
+      break;
+    }
+    if (!best) continue;
+
+    const auto* geom = _refShapes->shapePoints(best->sourceIndex, best->shapeId);
+
+    // copy the shape into the feed (once), with cumulative metric distances
+    std::string outId =
+        "ref" + std::to_string(best->sourceIndex) + "_" + best->shapeId;
+    if (!_feed->getShapes().has(outId)) {
+      ad::cppgtfs::gtfs::Shape shp(outId);
+      double cum = 0;
+      for (size_t i = 0; i < geom->size(); i++) {
+        if (i > 0) cum += pfaedle::router::refmatch::distM((*geom)[i - 1], (*geom)[i]);
+        shp.addPoint(ad::cppgtfs::gtfs::ShapePoint(
+            (*geom)[i].first, (*geom)[i].second, cum, i));
+      }
+      std::lock_guard<std::mutex> guard(_shpMutex);
+      _feed->getShapes().add(shp);
+    }
+
+    // shape_dist_traveled by stop projection; identical for all trips of
+    // the pattern as they share the stop sequence
+    auto dists = pfaedle::router::refmatch::projectStopsOntoShape(pat.coords, *geom);
+    for (auto* t : pat.trips) {
+      if (dists.size() != t->getStopTimes().size()) continue;
+      size_t i = 0;
+      for (const auto& st : t->getStopTimes()) {
+        const_cast<StopTime<Stop>&>(st).setShapeDistanceTravelled(dists[i]);
+        i++;
+      }
+      t->setShape(outId);
+      _refMatchedTrips++;
+    }
+  }
+
+  return _refMatchedTrips;
 }

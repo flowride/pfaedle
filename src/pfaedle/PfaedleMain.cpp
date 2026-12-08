@@ -22,6 +22,7 @@
 #include "pfaedle/config/MotConfig.h"
 #include "pfaedle/config/MotConfigReader.h"
 #include "pfaedle/gtfs/Feed.h"
+#include "pfaedle/gtfs/RefShapes.h"
 #include "pfaedle/gtfs/Writer.h"
 #include "pfaedle/netgraph/Graph.h"
 #include "pfaedle/osm/OsmIdSet.h"
@@ -171,6 +172,12 @@ int main(int argc, char** argv) {
   }
 
   auto tGtfsBuild = T_STOP(gtfsBuild);
+
+  // reference shape feeds, shared by all modes; first path has priority
+  pfaedle::gtfs::RefShapes refShapes;
+  if (!cfg.refShapePaths.empty()) {
+    refShapes.load(cfg.refShapePaths, cfg.verbosity);
+  }
 
   LOG(DEBUG) << "Read " << motCfgReader.getConfigs().size()
              << " unique MOT configs.";
@@ -343,7 +350,8 @@ int main(int argc, char** argv) {
       }
 
       ShapeBuilder shapeBuilder(&gtfs[0], usedMots, motCfg, &graph, &fStops,
-                                &restr, statsimiClassifier, router, cfg);
+                                &restr, statsimiClassifier, router, cfg,
+                                &refShapes);
 
       pfaedle::netgraph::Graph ng;
 
@@ -430,6 +438,10 @@ int main(int argc, char** argv) {
              {"num_tries", stats.numTries},
              {"total_hops", stats.totalHops},
              {"straightline_hops", stats.straightLineHops},
+             {"ref_matched_trips", stats.refMatchedTrips},
+             {"ref_rejected_geom", stats.refRejectedGeom},
+             {"ref_rejected_osmfit", stats.refRejectedOsmfit},
+             {"input_shapes_dropped", stats.inputShapesDropped},
              {"num_trie_leafs", stats.numTrieLeafs},
              {"dijkstra_iters", stats.dijkstraIters},
              {"time_solve", stats.solveTime},

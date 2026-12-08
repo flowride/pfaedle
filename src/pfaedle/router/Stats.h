@@ -21,7 +21,11 @@ struct Stats {
         solveTime(0),
         dijkstraIters(0),
         totalHops(0),
-        straightLineHops(0) {}
+        straightLineHops(0),
+        refMatchedTrips(0),
+        refRejectedGeom(0),
+        refRejectedOsmfit(0),
+        inputShapesDropped(0) {}
   size_t totNumTrips;
   size_t numTries;
   size_t numTrieLeafs;
@@ -32,6 +36,11 @@ struct Stats {
   // indicates matching quality problems
   size_t totalHops;
   size_t straightLineHops;
+  // reference-shape matching statistics
+  size_t refMatchedTrips;
+  size_t refRejectedGeom;
+  size_t refRejectedOsmfit;
+  size_t inputShapesDropped;
 };
 
 inline Stats operator+ (const Stats& c1, const Stats& c2) {
@@ -43,6 +52,10 @@ inline Stats operator+ (const Stats& c1, const Stats& c2) {
   ret.dijkstraIters += c2.dijkstraIters;
   ret.totalHops += c2.totalHops;
   ret.straightLineHops += c2.straightLineHops;
+  ret.refMatchedTrips += c2.refMatchedTrips;
+  ret.refRejectedGeom += c2.refRejectedGeom;
+  ret.refRejectedOsmfit += c2.refRejectedOsmfit;
+  ret.inputShapesDropped += c2.inputShapesDropped;
   return ret;
 }
 

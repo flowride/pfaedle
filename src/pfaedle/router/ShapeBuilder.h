@@ -19,9 +19,12 @@
 #include "pfaedle/config/MotConfig.h"
 #include "pfaedle/config/PfaedleConfig.h"
 #include "pfaedle/gtfs/Feed.h"
+#include "pfaedle/gtfs/RefShapes.h"
 #include "pfaedle/netgraph/Graph.h"
 #include "pfaedle/osm/Restrictor.h"
 #include "pfaedle/router/Misc.h"
+#include "pfaedle/router/OsmFitValidator.h"
+#include "pfaedle/router/RefMatch.h"
 #include "pfaedle/router/Router.h"
 #include "pfaedle/router/Stats.h"
 #include "pfaedle/router/TripTrie.h"
@@ -58,7 +61,8 @@ class ShapeBuilder {
       pfaedle::gtfs::Feed* feed, MOTs mots, const config::MotConfig& motCfg,
       trgraph::Graph* g, router::FeedStops* stops, osm::Restrictor* restr,
       const pfaedle::statsimiclassifier::StatsimiClassifier* classifier,
-      router::Router* router, const config::Config& cfg);
+      router::Router* router, const config::Config& cfg,
+      const pfaedle::gtfs::RefShapes* refShapes = 0);
 
   Stats shapeify(pfaedle::netgraph::Graph* outNg);
 
@@ -159,6 +163,18 @@ class ShapeBuilder {
   void writeTransitGraph(const router::EdgeListHops& shp, TrGraphEdgs* edgs,
                          const std::vector<pfaedle::gtfs::Trip*>& trips) const;
 
+  // reference-shape matching pre-pass: assigns validated external shapes
+  // to trips whose stop sequence matches a reference pattern, so they are
+  // excluded from OSM matching entirely. Returns matched trips count.
+  size_t matchRefShapes();
+
+  // validates shapes already present in the input feed against the OSM
+  // network and drops them from their trips if they do not fit
+  size_t validateInputShapes();
+
+  // lazily built geometric coverage index over all graph edges
+  const OsmFitValidator* osmFitValidator();
+
   void shapeWorker(
       const std::vector<const TripForest*>* tries, std::atomic<size_t>* at,
       std::map<std::string, size_t>* shpUsage,
@@ -177,6 +193,17 @@ class ShapeBuilder {
   // quality counters, written from worker threads during geometry assembly
   mutable std::atomic<size_t> _straightLineHops{0};
   mutable std::atomic<size_t> _totalHops{0};
+
+  // reference shapes, parsed once per pfaedle run (may be null)
+  const pfaedle::gtfs::RefShapes* _refShapes;
+
+  std::unique_ptr<OsmFitValidator> _osmFit;
+
+  // ref-matching outcome counters, written in the single-threaded pre-pass
+  size_t _refMatchedTrips{0};
+  size_t _refRejectedGeom{0};
+  size_t _refRejectedOsmfit{0};
+  size_t _inputShapesDropped{0};
 };
 
 }  // namespace router
