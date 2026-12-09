@@ -10,6 +10,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -213,6 +214,9 @@ class ShapeBuilder {
 
   // ref-matching outcome counters, written in the single-threaded pre-pass
   size_t _refMatchedTrips{0};
+  // trips that received a reference shape in the pre-pass — they must never
+  // be re-routed by clustering, even when --drop-shapes discards input shapes
+  std::unordered_set<const void*> _refMatchedTripSet;
   size_t _refRejectedGeom{0};
   size_t _refRejectedOsmfit{0};
   size_t _inputShapesDropped{0};

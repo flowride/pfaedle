@@ -919,7 +919,9 @@ TripForests ShapeBuilder::clusterTrips(Feed* f, MOTs mots) {
 
   // cluster by routing attr for parallization later on
   for (auto& trip : f->getTrips()) {
-    if (!_cfg.dropShapes && !trip.getShape().empty()) continue;
+    if (!trip.getShape().empty() &&
+        (!_cfg.dropShapes || _refMatchedTripSet.count(&trip)))
+      continue;
     if (trip.getStopTimes().size() < 2) continue;
     if (!mots.count(effectiveRouteType(trip)) ||
         !_motCfg.mots.count(effectiveRouteType(trip)))
@@ -1617,6 +1619,7 @@ size_t ShapeBuilder::matchRefShapes() {
         i++;
       }
       t->setShape(outId);
+      _refMatchedTripSet.insert(t);
       _refMatchedTrips++;
     }
   }
