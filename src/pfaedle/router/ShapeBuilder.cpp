@@ -484,6 +484,12 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
 
   for (auto& thr : thrds) thr.join();
 
+  // verify reference-matched trips against their network-routed geometry:
+  // reference shapes losing the comparison are rejected in favor of the
+  // network path (OSM is the geometric arbiter even for paths, not only
+  // for pointwise geometry)
+  if (_cfg.refVerifyRouting && !_refCandidates.empty()) verifyRefShapes();
+
   stats.solveTime = TOOK_UNTIL(tStart, TIME());
 
   LOG(INFO) << "Matched " << stats.totNumTrips << " trips in " << std::fixed
@@ -528,6 +534,7 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   stats.relationsRejected = _relationsRejected;
   stats.pass2Retried = _pass2Retried.load();
   stats.pass2Improved = _pass2Improved.load();
+  stats.refRejectedRouting = _refRejectedRouting;
 
   if (stats.totalHops > 0) {
     double ratio = (stats.straightLineHops * 100.0) / stats.totalHops;
@@ -919,9 +926,12 @@ TripForests ShapeBuilder::clusterTrips(Feed* f, MOTs mots) {
 
   // cluster by routing attr for parallization later on
   for (auto& trip : f->getTrips()) {
-    if (!trip.getShape().empty() &&
-        (!_cfg.dropShapes || _refMatchedTripSet.count(&trip)))
-      continue;
+    if (!trip.getShape().empty()) {
+      bool isRefMatched = _refMatchedTripSet.count(&trip) > 0;
+      if (!(isRefMatched && _cfg.refVerifyRouting) &&
+          (!_cfg.dropShapes || isRefMatched))
+        continue;
+    }
     if (trip.getStopTimes().size() < 2) continue;
     if (!mots.count(effectiveRouteType(trip)) ||
         !_motCfg.mots.count(effectiveRouteType(trip)))
@@ -1621,10 +1631,114 @@ size_t ShapeBuilder::matchRefShapes() {
       t->setShape(outId);
       _refMatchedTripSet.insert(t);
       _refMatchedTrips++;
+      if (_cfg.refVerifyRouting) {
+        RefCand cand;
+        cand.shapeId = outId;
+        cand.pattern = best;
+        cand.dists.assign(dists.begin(), dists.end());
+        _refCandidates[t] = cand;
+      }
     }
   }
 
   return _refMatchedTrips;
+}
+
+// _____________________________________________________________________________
+void ShapeBuilder::restoreRefShape(gtfs::Trip* t, const std::string& shapeId,
+                                   const pfaedle::gtfs::RefPattern* pat,
+                                   const std::vector<double>& dists) {
+  // the worker cleanup may have removed the reference shape from the feed
+  // when its last trip was re-routed; re-add it in that case
+  if (!_feed->getShapes().has(shapeId)) {
+    const auto* geom = _refShapes->shapePoints(pat->sourceIndex, pat->shapeId);
+    if (!geom) return;
+    ad::cppgtfs::gtfs::Shape shp(shapeId);
+    double cum = 0;
+    for (size_t i = 0; i < geom->size(); i++) {
+      if (i > 0) cum += pfaedle::router::refmatch::distM((*geom)[i - 1], (*geom)[i]);
+      shp.addPoint(ad::cppgtfs::gtfs::ShapePoint(
+          (*geom)[i].first, (*geom)[i].second, cum, i));
+    }
+    _feed->getShapes().add(shp);
+  }
+
+  t->setShape(shapeId);
+  size_t i = 0;
+  for (const auto& st : t->getStopTimes()) {
+    if (i >= dists.size()) break;
+    const_cast<StopTime<Stop>&>(st).setShapeDistanceTravelled(dists[i]);
+    i++;
+  }
+}
+
+// _____________________________________________________________________________
+void ShapeBuilder::verifyRefShapes() {
+  size_t rejected = 0;
+  size_t confirmed = 0;
+  size_t unrouted = 0;
+
+  for (const auto& kv : _refCandidates) {
+    gtfs::Trip* t = kv.first;
+    const RefCand& cand = kv.second;
+
+    // routing did not overwrite the reference shape (routing failure or
+    // exclusion): nothing to compare, the reference shape stands
+    if (t->getShape().empty() || t->getShape() == cand.shapeId) {
+      unrouted++;
+      continue;
+    }
+
+    // read the routed per-stop distances back from the stop times
+    std::vector<double> routedDists;
+    for (const auto& st : t->getStopTimes()) {
+      routedDists.push_back(st.getShapeDistanceTravelled());
+    }
+    if (routedDists.size() != cand.dists.size() || routedDists.size() < 2) {
+      restoreRefShape(t, cand.shapeId, cand.pattern, cand.dists);
+      confirmed++;
+      continue;
+    }
+
+    // compare hop lengths; a hop is only reliable evidence when the routed
+    // geometry is genuinely road-following — a routed length close to the
+    // crow-fly distance indicates a straight-line fallback, which says
+    // nothing about the reference shape
+    bool degraded = false;
+    const auto& stopTimes = t->getStopTimes();
+    for (size_t i = 0; i + 1 < cand.dists.size() && i + 1 < stopTimes.size();
+         i++) {
+      double refHop = cand.dists[i + 1] - cand.dists[i];
+      double routedHop = routedDists[i + 1] - routedDists[i];
+      if (refHop <= 0 || routedHop <= 0) continue;
+      const Stop* sa = stopTimes[i].getStop();
+      const Stop* sb = stopTimes[i + 1].getStop();
+      double crow = util::geo::haversine(sa->getLat(), sa->getLng(),
+                                         sb->getLat(), sb->getLng());
+      if (routedHop < crow * 1.1) continue;
+      if (refHop - routedHop >
+          std::max(_cfg.refVerifyMaxExcess, routedHop * _cfg.refVerifyMaxRatio)) {
+        degraded = true;
+        break;
+      }
+    }
+
+    if (degraded) {
+      // the network path is significantly shorter for the same stops: the
+      // reference shape describes an outdated movement — the routed
+      // geometry stays in place
+      rejected++;
+    } else {
+      restoreRefShape(t, cand.shapeId, cand.pattern, cand.dists);
+      confirmed++;
+    }
+  }
+
+  _refRejectedRouting = rejected;
+  if (rejected || confirmed)
+    LOG(INFO) << "Reference routing verification: " << rejected
+              << " trips reverted to network routing, " << confirmed
+              << " confirmed (" << unrouted << " not routed)";
 }
 
 // _____________________________________________________________________________

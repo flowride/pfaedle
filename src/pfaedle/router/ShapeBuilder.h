@@ -179,6 +179,18 @@ class ShapeBuilder {
   // network and drops them from their trips if they do not fit
   size_t validateInputShapes();
 
+  // post-pass verification of reference-matched trips: for each candidate
+  // trip that was additionally routed through the network, compares the
+  // per-hop lengths of the reference shape with the routed geometry. If
+  // the reference shape is significantly longer on any reliable hop, it is
+  // considered outdated (typically a removed roundabout or junction
+  // rebuild whose roads still exist geometrically) and the network-routed
+  // geometry is kept instead. Otherwise the reference shape is restored.
+  void verifyRefShapes();
+  void restoreRefShape(gtfs::Trip* t, const std::string& shapeId,
+                       const pfaedle::gtfs::RefPattern* pat,
+                       const std::vector<double>& dists);
+
   // validates OSM relation line annotations against the GTFS stop
   // sequences of the same line: a relation whose footprint does not cover
   // the actual stops of its line is outdated (e.g. never updated after a
@@ -211,6 +223,16 @@ class ShapeBuilder {
   const pfaedle::gtfs::RefShapes* _refShapes;
 
   std::unique_ptr<OsmFitValidator> _osmFit;
+
+  // per-trip reference-shape candidates kept for routing verification;
+  // the distances are the per-stop projections on the reference shape
+  struct RefCand {
+    std::string shapeId;
+    const pfaedle::gtfs::RefPattern* pattern = 0;
+    std::vector<double> dists;
+  };
+  std::unordered_map<gtfs::Trip*, RefCand> _refCandidates;
+  size_t _refRejectedRouting{0};
 
   // ref-matching outcome counters, written in the single-threaded pre-pass
   size_t _refMatchedTrips{0};

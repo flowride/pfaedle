@@ -44,6 +44,9 @@ struct Config {
         verbosity(0),
         simplifyTolerance(3.0),
         validateInputShapes(true),
+        refVerifyRouting(true),
+        refVerifyMaxExcess(100.0),
+        refVerifyMaxRatio(0.30),
         osmFitMinCoverage(0.90),
         osmFitMaxGap(200.0),
         osmFitMaxDist(25.0),
@@ -61,6 +64,17 @@ struct Config {
   // whether shapes already present in the input feed are validated against
   // the OSM network and dropped if they do not fit it
   bool validateInputShapes;
+  // whether reference-matched trips are additionally routed through the
+  // network and the reference shape is rejected when the network path is
+  // significantly shorter for the same stop sequence (catches outdated
+  // shapes that still geometrically fit, like removed-roundabout loops
+  // whose roads still exist as channelized connectors)
+  bool refVerifyRouting;
+  // verification thresholds: a hop of the reference shape is excessive if
+  // it is longer than the routed hop by both refVerifyMaxExcess meters and
+  // refVerifyMaxRatio times the routed hop length
+  double refVerifyMaxExcess;
+  double refVerifyMaxRatio;
   // OSM-fit validation thresholds: minimum fraction of the shape length
   // covered by network edges, maximum continuous uncovered gap in meters,
   // maximum distance to network edges in meters

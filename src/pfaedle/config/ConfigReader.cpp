@@ -176,6 +176,7 @@ void ConfigReader::read(Config* cfg, int argc, char** argv) {
                          {"simplify-tolerance", required_argument, 0, 18},
                          {"stats-json", required_argument, 0, 19},
                          {"no-input-shape-validation", no_argument, 0, 20},
+                         {"no-ref-verify", no_argument, 0, 21},
                          {0, 0, 0, 0}};
 
   int c;
@@ -272,6 +273,9 @@ void ConfigReader::read(Config* cfg, int argc, char** argv) {
         break;
       case 20:
         cfg->validateInputShapes = false;
+        break;
+      case 21:
+        cfg->refVerifyRouting = false;
         break;
       case 'v':
         std::cout << "pfaedle " << VERSION_FULL << std::endl;
