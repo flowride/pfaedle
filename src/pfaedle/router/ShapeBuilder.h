@@ -25,6 +25,7 @@
 #include "pfaedle/osm/Restrictor.h"
 #include "pfaedle/router/Misc.h"
 #include "pfaedle/router/OsmFitValidator.h"
+#include "pfaedle/router/TopoReplayValidator.h"
 #include "pfaedle/router/RefMatch.h"
 #include "pfaedle/router/Router.h"
 #include "pfaedle/router/Stats.h"
@@ -200,6 +201,9 @@ class ShapeBuilder {
   // lazily built geometric coverage index over all graph edges
   const OsmFitValidator* osmFitValidator();
 
+  // lazily built topological replay index over directed graph edges
+  const TopoReplayValidator* topoValidator();
+
   void shapeWorker(
       const std::vector<const TripForest*>* tries, std::atomic<size_t>* at,
       std::map<std::string, size_t>* shpUsage,
@@ -223,6 +227,9 @@ class ShapeBuilder {
   const pfaedle::gtfs::RefShapes* _refShapes;
 
   std::unique_ptr<OsmFitValidator> _osmFit;
+  std::unique_ptr<TopoReplayValidator> _topoReplay;
+  std::map<std::string, bool> _fitCache;
+  std::map<std::string, bool> _topoCache;
 
   // per-trip reference-shape candidates kept for routing verification;
   // the distances are the per-stop projections on the reference shape
@@ -241,6 +248,7 @@ class ShapeBuilder {
   std::unordered_set<const void*> _refMatchedTripSet;
   size_t _refRejectedGeom{0};
   size_t _refRejectedOsmfit{0};
+  size_t _refRejectedTopo{0};
   size_t _inputShapesDropped{0};
   size_t _relationsRejected{0};
   mutable std::atomic<size_t> _pass2Retried{0};

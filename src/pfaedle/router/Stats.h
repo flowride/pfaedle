@@ -26,6 +26,7 @@ struct Stats {
         refRejectedGeom(0),
         refRejectedOsmfit(0),
         refRejectedRouting(0),
+        refRejectedTopo(0),
         inputShapesDropped(0),
         relationsRejected(0),
         pass2Retried(0),
@@ -45,6 +46,7 @@ struct Stats {
   size_t refRejectedGeom;
   size_t refRejectedOsmfit;
   size_t refRejectedRouting;
+  size_t refRejectedTopo;
   size_t inputShapesDropped;
   // number of OSM relation line annotations dropped by validation
   size_t relationsRejected;
@@ -66,6 +68,7 @@ inline Stats operator+ (const Stats& c1, const Stats& c2) {
   ret.refRejectedGeom += c2.refRejectedGeom;
   ret.refRejectedOsmfit += c2.refRejectedOsmfit;
   ret.refRejectedRouting += c2.refRejectedRouting;
+  ret.refRejectedTopo += c2.refRejectedTopo;
   ret.inputShapesDropped += c2.inputShapesDropped;
   ret.relationsRejected += c2.relationsRejected;
   ret.pass2Retried += c2.pass2Retried;

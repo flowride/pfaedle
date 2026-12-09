@@ -41,6 +41,7 @@ using pfaedle::gtfs::StopTime;
 using pfaedle::gtfs::Trip;
 using pfaedle::osm::BBoxIdx;
 using pfaedle::router::OsmFitValidator;
+using pfaedle::router::TopoReplayValidator;
 using pfaedle::router::EdgeCandGroup;
 using pfaedle::router::EdgeCandMap;
 using pfaedle::router::EdgeListHops;
@@ -535,6 +536,7 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   stats.pass2Retried = _pass2Retried.load();
   stats.pass2Improved = _pass2Improved.load();
   stats.refRejectedRouting = _refRejectedRouting;
+  stats.refRejectedTopo = _refRejectedTopo;
 
   if (stats.totalHops > 0) {
     double ratio = (stats.straightLineHops * 100.0) / stats.totalHops;
@@ -1393,6 +1395,19 @@ double ShapeBuilder::emWeight(double mDist) const {
 }
 
 // _____________________________________________________________________________
+const TopoReplayValidator* ShapeBuilder::topoValidator() {
+  if (!_topoReplay) {
+    pfaedle::osm::BBoxIdx box(_cfg.boxPadding);
+    ShapeBuilder::getGtfsBox(_feed, _mots, _cfg.shapeTripId, _cfg.dropShapes,
+                             &box, _motCfg.osmBuildOpts.maxSpeed, 0,
+                             _cfg.verbosity);
+    _topoReplay.reset(new TopoReplayValidator(_g, _cfg.gridSize,
+                                              box.getFullBox()));
+  }
+  return _topoReplay.get();
+}
+
+// _____________________________________________________________________________
 const OsmFitValidator* ShapeBuilder::osmFitValidator() {
   if (!_osmFit) {
     pfaedle::osm::BBoxIdx box(_cfg.boxPadding);
@@ -1562,7 +1577,10 @@ size_t ShapeBuilder::matchRefShapes() {
               });
 
     // validate candidates geometrically, then against the OSM network;
-    // at most MAX_CANDIDATES_TO_VALIDATE validations per source
+    // at most MAX_CANDIDATES_TO_VALIDATE validations per source. Fit and
+    // topological validation results are memoized per shape: they are
+    // deterministic for the lifetime of the validators (one graph state),
+    // and the same shape is candidate of many patterns.
     const pfaedle::gtfs::RefPattern* best = 0;
     std::map<int, size_t> validationsPerSource;
     for (const auto& c : scored) {
@@ -1581,18 +1599,65 @@ size_t ShapeBuilder::matchRefShapes() {
         continue;
       }
 
+      const std::string shapeKey =
+          std::to_string(src) + ":" + c.first->shapeId;
+
       // OSM is the geometric arbiter: a reference shape not fitting the
       // current network is outdated and loses against OSM matching
-      auto fit = osmFitValidator()->validate(geom->size() ? *geom : *geom,
-                                             _cfg.osmFitMaxDist,
-                                             _cfg.osmFitMinCoverage,
-                                             _cfg.osmFitMaxGap);
-      if (!fit.passed) {
+      bool fitPassed = false;
+      auto fitIt = _fitCache.find(shapeKey);
+      if (fitIt != _fitCache.end()) {
+        fitPassed = fitIt->second;
+      } else {
+        auto fit = osmFitValidator()->validate(*geom, _cfg.osmFitMaxDist,
+                                               _cfg.osmFitMinCoverage,
+                                               _cfg.osmFitMaxGap);
+        fitPassed = fit.passed;
+        _fitCache[shapeKey] = fitPassed;
+        if (!fitPassed) {
+          LOG(INFO) << "Reference shape " << c.first->shapeId
+                    << " (source " << src << ") failed OSM-fit (coverage "
+                    << std::fixed << std::setprecision(2) << fit.coverage
+                    << ", max gap " << fit.maxGapMeters << " m)";
+        }
+      }
+      if (!fitPassed) {
         _refRejectedOsmfit++;
-        LOG(INFO) << "Reference shape " << c.first->shapeId
-                  << " (source " << src << ") failed OSM-fit (coverage "
-                  << std::fixed << std::setprecision(2) << fit.coverage
-                  << ", max gap " << fit.maxGapMeters << " m)";
+        continue;
+      }
+
+      // topological arbiter: the shape must replay as a continuous legal
+      // path through the directed network. In dense channelized junctions
+      // a geometrically fitting shape can still describe impossible
+      // movements (removed roundabout circulation over connectors)
+      bool topoPassed = false;
+      auto topoIt = _topoCache.find(shapeKey);
+      if (topoIt != _topoCache.end()) {
+        topoPassed = topoIt->second;
+      } else {
+        auto topo = topoValidator()->validate(*geom, _cfg.osmFitMaxDist, 80.0,
+                                              _cfg.osmFitMinCoverage,
+                                              _cfg.osmFitMaxGap);
+        topoPassed = topo.passed;
+        _topoCache[shapeKey] = topoPassed;
+        if (topoPassed) {
+          LOG(INFO) << "Reference shape " << c.first->shapeId
+                    << " (source " << src << ") topo replay passed"
+                    << " (coverage " << std::fixed << std::setprecision(2)
+                    << topo.coverage << ", max gap " << topo.maxGapMeters
+                    << " m)";
+        } else {
+          LOG(INFO) << "Reference shape " << c.first->shapeId
+                    << " (source " << src << ") failed topological replay"
+                    << " (coverage " << std::fixed << std::setprecision(2)
+                    << topo.coverage << ", max gap " << topo.maxGapMeters
+                    << " m, candOk " << topo.candOk << ", distRej "
+                    << topo.distRej << ", bearingRej " << topo.bearingRej
+                    << ")";
+        }
+      }
+      if (!topoPassed) {
+        _refRejectedTopo++;
         continue;
       }
 
