@@ -432,6 +432,15 @@ void MotConfigReader::parse(const std::vector<std::string>& paths,
       cfg.routingOpts.relationsMode = mode;
     }
 
+    if (p.hasKey(secStr, "routing_fast_hops_sources")) {
+      int64_t val = p.getInt(secStr, "routing_fast_hops_sources");
+      if (val < 1) {
+        LOG(WARN) << "routing_fast_hops_sources must be >= 1, using 1";
+        val = 1;
+      }
+      cfg.routingOpts.fastHopsNumSources = static_cast<size_t>(val);
+    }
+
     // store this at two places, as we are writing the punishment into the graph
     cfg.osmBuildOpts.noLinesPunishFact = cfg.routingOpts.noLinesPunishFact;
 

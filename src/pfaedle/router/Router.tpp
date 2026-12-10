@@ -430,6 +430,159 @@ void RouterImpl<TW>::hops(const EdgeCandGroup& froms, const EdgeCandGroup& tos,
 }
 
 // _____________________________________________________________________________
+// Multi-source edge-based Dijkstra which keeps, for each target edge, the up to
+// kBest cheapest DISTINCT source edges (instead of only the single best one,
+// like EDijkstra's multi-source variant does). An edge is settled at most once
+// per distinct source, and at most kBest times overall. Because continuation
+// costs in edge-based routing only depend on the edge being left - never on the
+// path leading to it - the kBest cheapest distinct source labels settled on an
+// edge dominate any pruned label for every possible continuation, so the
+// per-edge cap preserves the kBest cheapest sources per target (exactly for
+// consistent cost orderings, approximately otherwise).
+//
+// The result maps each reached target edge to a list of (source edge, cost)
+// pairs, where the cost includes the source's initial cost (like in EDijkstra's
+// init-multi-source variant).
+template <typename CostFuncT, typename HeurFuncT>
+static void hopsFastKBestSources(
+    const std::set<trgraph::Edge*>& from, const std::set<trgraph::Edge*>& to,
+    const std::unordered_map<trgraph::Edge*, uint32_t>& initCosts,
+    uint32_t stall, size_t kBest, const CostFuncT& costFunc,
+    const HeurFuncT& heurFunc,
+    std::unordered_map<trgraph::Edge*,
+                       std::vector<std::pair<trgraph::Edge*, uint32_t>>>* res) {
+  // a single label in the multi-label search: the edge being settled, the
+  // source edge this label originates from, the cost so far including the
+  // source's initial cost (d) and the pure routing cost without any initial
+  // costs (dwi), the latter being used for stall-on-max-cost pruning
+  struct Lbl {
+    trgraph::Edge* e;
+    trgraph::Edge* src;
+    uint32_t d;
+    uint32_t dwi;
+  };
+
+  radix_heap::pair_radix_heap<uint32_t, Lbl> pq;
+
+  // settled source labels per edge, at most one per distinct source edge
+  std::unordered_map<trgraph::Edge*,
+                     std::vector<std::pair<trgraph::Edge*, uint32_t>>>
+      settled;
+
+  // put all source edges on the priority queue with their initial costs,
+  // each of them being its own source
+  for (auto e : from) {
+    uint32_t iCost = initCosts.find(e)->second;
+    pq.push(iCost + heurFunc(e, to), {e, e, iCost, 0});
+  }
+
+  size_t saturatedTargets = 0;
+
+  while (!pq.empty()) {
+    if (costFunc.inf() <= pq.topKey()) break;
+
+    const Lbl cur = pq.topVal();
+    pq.pop();
+
+    auto& lbls = settled[cur.e];
+
+    size_t settledPos = lbls.size();
+    for (size_t i = 0; i < lbls.size(); i++) {
+      if (lbls[i].first == cur.src) {
+        settledPos = i;
+        break;
+      }
+    }
+
+    if (settledPos < lbls.size()) {
+      // re-pop of an already settled source on this edge: labels for the same
+      // edge are popped in non-decreasing cost order, so the first settle of
+      // a source was the cheapest one and re-pops are dominated - unless the
+      // heuristic is inconsistent, in which case a cheaper label may surface
+      // after settling (like in EDijkstra, which re-settles in that case)
+      if (lbls[settledPos].second <= cur.d) continue;
+
+      lbls[settledPos].second = cur.d;
+
+      // if this edge is a target edge, also correct the already recorded cost
+      auto ri = res->find(cur.e);
+      if (ri != res->end()) {
+        for (auto& r : ri->second) {
+          if (r.first == cur.src) {
+            r.second = cur.d;
+            break;
+          }
+        }
+      }
+    } else {
+      // prune labels of sources that did not make it into the kBest cheapest
+      // distinct sources on this edge - they are dominated for any
+      // continuation
+      if (lbls.size() >= kBest) continue;
+
+      lbls.push_back({cur.src, cur.d});
+
+      if (to.count(cur.e)) {
+        (*res)[cur.e].push_back({cur.src, cur.d});
+
+        if ((*res)[cur.e].size() >= kBest) {
+          saturatedTargets++;
+          if (saturatedTargets == to.size()) break;
+        }
+      }
+    }
+
+    // relax forward adjacency, mirroring EDijkstra::relaxInitNoResEdgs - the
+    // source edge (not the parent edge) is propagated unchanged
+    if (cur.e->getFrom()->hasEdgeIn(cur.e) &&
+        cur.e->getFrom() != cur.e->getTo()) {
+      // for undirected graphs
+      for (const auto edge : cur.e->getFrom()->getAdjListOut()) {
+        if (edge == cur.e) continue;
+        const uint32_t newC = costFunc(cur.e, cur.e->getFrom(), edge);
+        const uint32_t newDwi = cur.dwi + newC;
+
+        if (stall <= newDwi) continue;
+        if (costFunc.inf() <= newC) continue;
+
+        const uint32_t newD = cur.d + newC;
+        if (newD < cur.d) continue;  // cost overflow
+        if (costFunc.inf() <= newD) continue;
+
+        const uint32_t h = heurFunc(edge, to);
+        if (costFunc.inf() <= h) continue;
+
+        const uint32_t newKey = newD + h;
+        if (newKey < newD) continue;  // cost overflow
+
+        pq.push(newKey, {edge, cur.src, newD, newDwi});
+      }
+    }
+
+    for (const auto edge : cur.e->getTo()->getAdjListOut()) {
+      if (edge == cur.e) continue;
+      const uint32_t newC = costFunc(cur.e, cur.e->getTo(), edge);
+      const uint32_t newDwi = cur.dwi + newC;
+
+      if (stall <= newDwi) continue;
+      if (costFunc.inf() <= newC) continue;
+
+      const uint32_t newD = cur.d + newC;
+      if (newD < cur.d) continue;  // cost overflow
+      if (costFunc.inf() <= newD) continue;
+
+      const uint32_t h = heurFunc(edge, to);
+      if (costFunc.inf() <= h) continue;
+
+      const uint32_t newKey = newD + h;
+      if (newKey < newD) continue;  // cost overflow
+
+      pq.push(newKey, {edge, cur.src, newD, newDwi});
+    }
+  }
+}
+
+// _____________________________________________________________________________
 template <typename TW>
 void RouterImpl<TW>::hopsFast(const EdgeCandGroup& froms,
                               const EdgeCandGroup& tos,
@@ -522,57 +675,67 @@ void RouterImpl<TW>::hopsFast(const EdgeCandGroup& froms,
 
   typename TW::DistHeur distH(maxSpeed, rOpts, eTos);
 
-  const auto& costs =
-      EDijkstra::shortestPath(eFrs, eTos, initCosts, maxCost, costF, distH);
+  size_t kBest = rOpts.fastHopsNumSources;
+  if (kBest == 0) kBest = 1;
 
-  for (const auto& c : costs) {
-    auto toEdg = c.first;
-    if (c.second.second >= costF.inf()) {
+  std::unordered_map<trgraph::Edge*,
+                     std::vector<std::pair<trgraph::Edge*, uint32_t>>>
+      costs;
+  hopsFastKBestSources(eFrs, eTos, initCosts, maxCost, kBest, costF, distH,
+                       &costs);
+
+  for (trgraph::Edge* toEdg : eTos) {
+    const auto toRes = costs.find(toEdg);
+
+    if (toRes == costs.end() || toRes->second.empty()) {
       if (hopCache) hopCache->setMin(eFrs, toEdg, maxCost);
-      continue;  // no path found
+      continue;  // no path found from any source
     }
-    auto fromEdg = c.second.first;
-    uint32_t cost = c.second.second - initCosts[fromEdg];
 
-    if (cost >= maxCost) continue;
+    for (const auto& srcCost : toRes->second) {
+      auto fromEdg = srcCost.first;
+      uint32_t cost = srcCost.second - initCosts[fromEdg];
 
-    for (size_t frId : eFrCands.find(fromEdg)->second) {
-      const auto& fr = froms[frId];
-      auto costFr = costF(fr.e, 0, 0);
+      if (cost >= maxCost) continue;
 
-      for (size_t toId : eToCands.find(toEdg)->second) {
-        const auto& to = tos[toId];
-        uint32_t wrCost = cost;
+      for (size_t frId : eFrCands.find(fromEdg)->second) {
+        const auto& fr = froms[frId];
+        auto costFr = costF(fr.e, 0, 0);
 
-        if (fr.e == to.e) {
-          if (fr.progr <= to.progr) {
-            const auto costTo = costF(to.e, 0, 0);
-            const uint32_t progrCFr = costFr * fr.progr;
-            const uint32_t progrCTo = costTo * to.progr;
+        for (size_t toId : eToCands.find(toEdg)->second) {
+          const auto& to = tos[toId];
+          uint32_t wrCost = cost;
 
-            // calculate this in one step to avoid uint32_t underflow below
-            wrCost += progrCTo - progrCFr;
+          if (fr.e == to.e) {
+            if (fr.progr <= to.progr) {
+              const auto costTo = costF(to.e, 0, 0);
+              const uint32_t progrCFr = costFr * fr.progr;
+              const uint32_t progrCTo = costTo * to.progr;
+
+              // calculate this in one step to avoid uint32_t underflow below
+              wrCost += progrCTo - progrCFr;
+            } else {
+              // trivial case we can ignore
+              continue;
+            }
           } else {
-            // trivial case we can ignore
-            continue;
-          }
-        } else {
-          // subtract progression cost on first edge
-          if (fr.progr > 0) {
-            const uint32_t progrCFr = costFr * fr.progr;
-            wrCost -= progrCFr;
+            // subtract progression cost on first edge
+            if (fr.progr > 0) {
+              const uint32_t progrCFr = costFr * fr.progr;
+              wrCost -= progrCFr;
+            }
+
+            // add progression cost on last edge
+            if (to.progr > 0) {
+              const auto costTo = costF(to.e, 0, 0);
+              const uint32_t progrCTo = costTo * to.progr;
+              wrCost += progrCTo;
+            }
           }
 
-          // add progression cost on last edge
-          if (to.progr > 0) {
-            const auto costTo = costF(to.e, 0, 0);
-            const uint32_t progrCTo = costTo * to.progr;
-            wrCost += progrCTo;
+          if (wrCost < maxCost - maxProgrStart) {
+            rCosts->push_back({{frId, toId}, wrCost});
           }
-        }
-
-        if (wrCost < maxCost - maxProgrStart) {
-          rCosts->push_back({{frId, toId}, wrCost});
         }
       }
     }
