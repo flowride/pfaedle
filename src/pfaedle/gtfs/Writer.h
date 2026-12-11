@@ -22,7 +22,11 @@ class Writer {
  public:
   Writer() {}
 
-  void write(Feed* sourceFeed, const std::string& path) const;
+  // Writes the feed to path. If simplifyToleranceMeters is > 0, all written
+  // shapes are simplified with a Douglas-Peucker tolerance (in meters),
+  // preserving per-point shape_dist_traveled of surviving points.
+  void write(Feed* sourceFeed, const std::string& path,
+             double simplifyToleranceMeters = 0) const;
 
  private:
   void writeFeedInfo(Feed* f, std::ostream* os) const;
@@ -35,7 +39,8 @@ class Writer {
   void writeTransfers(Feed* f, std::ostream* os) const;
   void writeFares(Feed* f, std::ostream* os) const;
   void writeFareRules(Feed* f, std::ostream* os) const;
-  void writeShapes(Feed* f, std::ostream* os) const;
+  void writeShapes(Feed* f, std::ostream* os,
+                   double simplifyToleranceMeters) const;
   bool writeTrips(Feed* f, std::ostream* os) const;
   void writeStopTimes(Feed* f, std::ostream* os) const;
   void writeLevels(Feed* f, std::ostream* os) const;

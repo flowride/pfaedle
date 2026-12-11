@@ -98,6 +98,10 @@ class EdgePL {
   // Add a TransitedgeLine to this payload's edge
   void addLine(const TransitEdgeLine* l);
 
+  // removes a line reference from this edge, decreasing its refcount;
+  // used to drop annotations of OSM relations failing validation
+  void removeLine(const TransitEdgeLine* l);
+
   // Add multiple TransitedgeLine objects to this payload's edge
   void addLines(const std::vector<TransitEdgeLine*>& l);
 

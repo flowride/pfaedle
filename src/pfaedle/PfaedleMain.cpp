@@ -22,6 +22,7 @@
 #include "pfaedle/config/MotConfig.h"
 #include "pfaedle/config/MotConfigReader.h"
 #include "pfaedle/gtfs/Feed.h"
+#include "pfaedle/gtfs/RefShapes.h"
 #include "pfaedle/gtfs/Writer.h"
 #include "pfaedle/netgraph/Graph.h"
 #include "pfaedle/osm/OsmIdSet.h"
@@ -171,6 +172,12 @@ int main(int argc, char** argv) {
   }
 
   auto tGtfsBuild = T_STOP(gtfsBuild);
+
+  // reference shape feeds, shared by all modes; first path has priority
+  pfaedle::gtfs::RefShapes refShapes;
+  if (!cfg.refShapePaths.empty()) {
+    refShapes.load(cfg.refShapePaths, cfg.verbosity);
+  }
 
   LOG(DEBUG) << "Read " << motCfgReader.getConfigs().size()
              << " unique MOT configs.";
@@ -343,7 +350,8 @@ int main(int argc, char** argv) {
       }
 
       ShapeBuilder shapeBuilder(&gtfs[0], usedMots, motCfg, &graph, &fStops,
-                                &restr, statsimiClassifier, router, cfg);
+                                &restr, statsimiClassifier, router, cfg,
+                                &refShapes);
 
       pfaedle::netgraph::Graph ng;
 
@@ -428,6 +436,17 @@ int main(int argc, char** argv) {
              {"num_nodes_tot", numNodesTot},
              {"num_edges_tot", numEdgesTot},
              {"num_tries", stats.numTries},
+             {"total_hops", stats.totalHops},
+             {"straightline_hops", stats.straightLineHops},
+             {"ref_matched_trips", stats.refMatchedTrips},
+             {"ref_rejected_geom", stats.refRejectedGeom},
+             {"ref_rejected_osmfit", stats.refRejectedOsmfit},
+             {"ref_rejected_routing", stats.refRejectedRouting},
+             {"ref_rejected_topo", stats.refRejectedTopo},
+             {"input_shapes_dropped", stats.inputShapesDropped},
+             {"relations_rejected", stats.relationsRejected},
+             {"pass2_retried", stats.pass2Retried},
+             {"pass2_improved", stats.pass2Improved},
              {"num_trie_leafs", stats.numTrieLeafs},
              {"dijkstra_iters", stats.dijkstraIters},
              {"time_solve", stats.solveTime},
@@ -438,7 +457,8 @@ int main(int argc, char** argv) {
              {"peak-memory-bytes", static_cast<size_t>(util::getPeakRSS())}}}};
 
     std::ofstream ofs;
-    ofs.open(cfg.dbgOutputPath + "/stats.json");
+    ofs.open(cfg.statsJsonPath.empty() ? cfg.dbgOutputPath + "/stats.json"
+                                       : cfg.statsJsonPath);
     util::json::Writer wr(&ofs, 10, true);
     wr.val(jsonStats);
     wr.closeAll();
@@ -448,7 +468,7 @@ int main(int argc, char** argv) {
     try {
       LOG(INFO) << "Writing output GTFS to " << cfg.outputPath << " ...";
       pfaedle::gtfs::Writer w;
-      w.write(&gtfs[0], cfg.outputPath);
+      w.write(&gtfs[0], cfg.outputPath, cfg.simplifyTolerance);
     } catch (const ad::cppgtfs::WriterException& ex) {
       LOG(ERROR) << "Could not write output GTFS feed, reason was:";
       std::cerr << ex.what() << std::endl;

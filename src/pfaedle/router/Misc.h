@@ -46,6 +46,19 @@ struct RoutingOpts {
         turnRestrCost(0),
         popReachEdge(true),
         noSelfHops(true) {}
+  // relation usage policy per mode: "always" (legacy), "never" (annotations
+  // dropped before routing), "fallback" (neutral pass first, biased re-route
+  // only for degraded trips)
+  std::string relationsMode = "always";
+  // maximal number of distinct source edges kept per target edge in the fast
+  // multi-source hop routing. 1 reproduces the upstream behavior (single best
+  // source per target edge); higher values restore the visibility of
+  // alternative chains in the dynamic program at increased runtime cost.
+  // Because continuation costs in edge-based routing only depend on the edge
+  // being left (never on the path leading to it), capping the number of
+  // settled distinct sources per edge at this value preserves exactly the
+  // k best sources per target for consistent cost orderings.
+  size_t fastHopsNumSources = 3;
   uint32_t fullTurnPunishFac;
   double fullTurnAngle;
   double lineUnmatchedPunishFact;
@@ -86,7 +99,9 @@ inline bool operator==(const RoutingOpts& a, const RoutingOpts& b) {
          a.emPenMethod == b.emPenMethod &&
          a.statsimiMethod == b.statsimiMethod &&
          a.useStations == b.useStations && a.popReachEdge == b.popReachEdge &&
-         a.noSelfHops == b.noSelfHops;
+         a.noSelfHops == b.noSelfHops &&
+         a.fastHopsNumSources == b.fastHopsNumSources &&
+         a.relationsMode == b.relationsMode;
 }
 
 typedef std::set<trgraph::Node*> NodeSet;

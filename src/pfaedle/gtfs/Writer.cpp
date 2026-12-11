@@ -19,6 +19,7 @@
 #include "ad/cppgtfs/Writer.h"
 #include "ad/cppgtfs/gtfs/flat/Agency.h"
 #include "ad/util/CsvWriter.h"
+#include "pfaedle/gtfs/ShapeSimplify.h"
 #include "pfaedle/gtfs/Writer.h"
 
 using ad::cppgtfs::Parser;
@@ -30,7 +31,8 @@ using pfaedle::gtfs::Writer;
 using util::getTmpFName;
 
 // ____________________________________________________________________________
-void Writer::write(gtfs::Feed* sourceFeed, const std::string& path) const {
+void Writer::write(gtfs::Feed* sourceFeed, const std::string& path,
+                   double simplifyToleranceMeters) const {
   bool toZip =
       (path.size() > 3 && 0 == path.compare(path.size() - 4, 4, ".zip"));
 
@@ -263,7 +265,7 @@ void Writer::write(gtfs::Feed* sourceFeed, const std::string& path) const {
     curFileTg = gtfsPath + "/shapes.txt";
     fs.open(curFile.c_str());
     if (!fs.good()) cannotWrite(curFile, curFileTg);
-    writeShapes(sourceFeed, &fs);
+    writeShapes(sourceFeed, &fs, simplifyToleranceMeters);
     fs.close();
 
     if (toZip) {
@@ -664,11 +666,34 @@ void Writer::writeFareRules(gtfs::Feed* sourceFeed, std::ostream* os) const {
 }
 
 // ____________________________________________________________________________
-void Writer::writeShapes(gtfs::Feed* sourceFeed, std::ostream* os) const {
+void Writer::writeShapes(gtfs::Feed* sourceFeed, std::ostream* os,
+                         double simplifyToleranceMeters) const {
   auto csvw = ad::cppgtfs::Writer::getShapesCsvw(os);
   csvw->flushLine();
   ad::cppgtfs::gtfs::flat::ShapePoint sp;
   ad::cppgtfs::Writer w;
+
+  // Points are buffered per contiguous shape-id run so they can be
+  // simplified as a whole polyline before writing. Both input shapes.txt
+  // files and pfaedle's own storage points are contiguous per shape id
+  // in practice.
+  std::vector<ad::cppgtfs::gtfs::flat::ShapePoint> buf;
+  std::string bufId;
+
+  auto flushBuf = [&]() {
+    if (buf.empty()) return;
+    simplifyShapePoints(&buf, simplifyToleranceMeters);
+    for (const auto& pt : buf) w.writeShapePoint(pt, csvw.get());
+    buf.clear();
+  };
+
+  auto pushPt = [&](const ad::cppgtfs::gtfs::flat::ShapePoint& pt) {
+    if (pt.id != bufId) {
+      flushBuf();
+      bufId = pt.id;
+    }
+    buf.push_back(pt);
+  };
 
   Parser p(sourceFeed->getPath());
   auto csvp = p.getCsvParser("shapes.txt");
@@ -690,14 +715,16 @@ void Writer::writeShapes(gtfs::Feed* sourceFeed, std::ostream* os) const {
         }
       }
 
-      w.writeShapePoint(sp, csvw.get());
+      pushPt(sp);
     }
   }
 
   sourceFeed->getShapes().open();
   while (sourceFeed->getShapes().nextStoragePt(&sp)) {
-    w.writeShapePoint(sp, csvw.get());
+    pushPt(sp);
   }
+
+  flushBuf();
 }
 
 // ____________________________________________________________________________

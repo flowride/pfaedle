@@ -16,6 +16,7 @@
 #include "ad/cppgtfs/gtfs/Feed.h"
 #include "pfaedle/Def.h"
 #include "pfaedle/gtfs/Feed.h"
+#include "pfaedle/gtfs/InputShapeGeoms.h"
 #include "pfaedle/gtfs/StopTime.h"
 #include "pfaedle/osm/OsmBuilder.h"
 #include "pfaedle/router/ShapeBuilder.h"
@@ -39,6 +40,8 @@ using pfaedle::gtfs::Feed;
 using pfaedle::gtfs::StopTime;
 using pfaedle::gtfs::Trip;
 using pfaedle::osm::BBoxIdx;
+using pfaedle::router::OsmFitValidator;
+using pfaedle::router::TopoReplayValidator;
 using pfaedle::router::EdgeCandGroup;
 using pfaedle::router::EdgeCandMap;
 using pfaedle::router::EdgeListHops;
@@ -65,7 +68,8 @@ ShapeBuilder::ShapeBuilder(
     pfaedle::trgraph::Graph* g, router::FeedStops* fStops,
     osm::Restrictor* restr,
     const pfaedle::statsimiclassifier::StatsimiClassifier* classifier,
-    router::Router* router, const config::Config& cfg)
+    router::Router* router, const config::Config& cfg,
+    const pfaedle::gtfs::RefShapes* refShapes)
     : _feed(feed),
       _mots(mots),
       _motCfg(motCfg),
@@ -75,7 +79,8 @@ ShapeBuilder::ShapeBuilder(
       _curShpCnt(0),
       _restr(restr),
       _classifier(classifier),
-      _router(router) {
+      _router(router),
+      _refShapes(refShapes) {
   pfaedle::osm::BBoxIdx box(cfg.boxPadding);
   ShapeBuilder::getGtfsBox(feed, mots, cfg.shapeTripId, cfg.dropShapes, &box,
                            _motCfg.osmBuildOpts.maxSpeed, 0, cfg.verbosity);
@@ -341,14 +346,16 @@ std::pair<std::vector<LINE>, Stats> ShapeBuilder::shapeL(Trip* trip) {
 // _____________________________________________________________________________
 std::map<size_t, pfaedle::router::EdgeListHops> ShapeBuilder::route(
     const TripTrie<pfaedle::gtfs::Trip>* trie, const EdgeCandMap& ecm,
-    HopCache* hopCache) const {
-  return _router->route(trie, ecm, _motCfg.routingOpts, *_restr, hopCache,
-                        _cfg.noFastHops);
+    HopCache* hopCache, const router::RoutingOpts* rOptsOverride) const {
+  return _router->route(trie, ecm,
+                        rOptsOverride ? *rOptsOverride : _motCfg.routingOpts,
+                        *_restr, hopCache, _cfg.noFastHops);
 }
 
 // _____________________________________________________________________________
 std::map<size_t, EdgeListHops> ShapeBuilder::shapeify(
-    const TripTrie<pfaedle::gtfs::Trip>* trie, HopCache* hopCache) const {
+    const TripTrie<pfaedle::gtfs::Trip>* trie, HopCache* hopCache,
+    const router::RoutingOpts* rOptsOverride) const {
   LOG(VDEBUG) << "Map-matching trie " << trie;
 
   assert(trie->getNdTrips().size());
@@ -357,7 +364,7 @@ std::map<size_t, EdgeListHops> ShapeBuilder::shapeify(
 
   std::map<size_t, EdgeListHops> ret;
 
-  const auto& routes = route(trie, getECM(trie), hopCache);
+  const auto& routes = route(trie, getECM(trie), hopCache, rOptsOverride);
 
   for (const auto& route : routes) {
     ret[route.first] = route.second;
@@ -386,6 +393,31 @@ EdgeListHops ShapeBuilder::shapeify(Trip* trip) {
 Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   Stats stats;
   EDijkstra::ITERS = 0;
+
+  // external-shape pre-pass: OSM-fit validation of input shapes (dropping
+  // outdated ones), then reference-shape matching. Matched trips receive a
+  // shape here and are excluded from clustering below automatically.
+  if (_cfg.validateInputShapes) {
+    size_t dropped = validateInputShapes();
+    if (dropped)
+      LOG(INFO) << "Dropped " << dropped
+                << " outdated input shape(s) failing OSM-fit validation";
+    _inputShapesDropped = dropped;
+  }
+  {
+    size_t rejected = validateRelations();
+    if (rejected)
+      LOG(INFO) << "Dropped annotations of " << rejected
+                << " outdated OSM relation line(s) failing GTFS stop "
+                   "coherence validation";
+    _relationsRejected = rejected;
+  }
+  if (_refShapes && !_refShapes->empty()) {
+    size_t matched = matchRefShapes();
+    LOG(INFO) << "Reference shapes: matched " << matched << " trips ("
+              << _refRejectedGeom << " candidates rejected geometrically, "
+              << _refRejectedOsmfit << " rejected by OSM-fit)";
+  }
 
   T_START(cluster);
   LOG(DEBUG) << "Clustering trips...";
@@ -453,6 +485,12 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
 
   for (auto& thr : thrds) thr.join();
 
+  // verify reference-matched trips against their network-routed geometry:
+  // reference shapes losing the comparison are rejected in favor of the
+  // network path (OSM is the geometric arbiter even for paths, not only
+  // for pointwise geometry)
+  if (_cfg.refVerifyRouting && !_refCandidates.empty()) verifyRefShapes();
+
   stats.solveTime = TOOK_UNTIL(tStart, TIME());
 
   LOG(INFO) << "Matched " << stats.totNumTrips << " trips in " << std::fixed
@@ -488,6 +526,24 @@ Stats ShapeBuilder::shapeify(pfaedle::netgraph::Graph* outNg) {
   }
 
   stats.dijkstraIters = EDijkstra::ITERS;
+  stats.totalHops = _totalHops.load();
+  stats.straightLineHops = _straightLineHops.load();
+  stats.refMatchedTrips = _refMatchedTrips;
+  stats.refRejectedGeom = _refRejectedGeom;
+  stats.refRejectedOsmfit = _refRejectedOsmfit;
+  stats.inputShapesDropped = _inputShapesDropped;
+  stats.relationsRejected = _relationsRejected;
+  stats.pass2Retried = _pass2Retried.load();
+  stats.pass2Improved = _pass2Improved.load();
+  stats.refRejectedRouting = _refRejectedRouting;
+  stats.refRejectedTopo = _refRejectedTopo;
+
+  if (stats.totalHops > 0) {
+    double ratio = (stats.straightLineHops * 100.0) / stats.totalHops;
+    LOG(INFO) << "Straight-line fallback hops: " << stats.straightLineHops
+              << " / " << stats.totalHops << " (" << std::fixed
+              << std::setprecision(2) << ratio << "%)";
+  }
 
   return stats;
 }
@@ -872,7 +928,12 @@ TripForests ShapeBuilder::clusterTrips(Feed* f, MOTs mots) {
 
   // cluster by routing attr for parallization later on
   for (auto& trip : f->getTrips()) {
-    if (!_cfg.dropShapes && !trip.getShape().empty()) continue;
+    if (!trip.getShape().empty()) {
+      bool isRefMatched = _refMatchedTripSet.count(&trip) > 0;
+      if (!(isRefMatched && _cfg.refVerifyRouting) &&
+          (!_cfg.dropShapes || isRefMatched))
+        continue;
+    }
     if (trip.getStopTimes().size() < 2) continue;
     if (!mots.count(effectiveRouteType(trip)) ||
         !_motCfg.mots.count(effectiveRouteType(trip)))
@@ -983,10 +1044,13 @@ std::vector<LINE> ShapeBuilder::getGeom(const EdgeListHops& hops,
                                         Trip* t, size_t numOthers) const {
   std::vector<LINE> ret;
 
+  _totalHops += hops.size();
+
   for (size_t i = hops.size(); i > 0; i--) {
     const auto& hop = hops[i - 1];
     if (!hop.start || !hop.end) {
       // no hop was found, use the fallback geometry
+      _straightLineHops++;
 
       if (_cfg.verbosity) {
         const auto stopFr = t->getStopTimes()[hops.size() - i].getStop();
@@ -1194,7 +1258,52 @@ void ShapeBuilder::shapeWorker(
 
     for (size_t i = 0; i < forest.size(); i++) {
       const TripTrie<pfaedle::gtfs::Trip>* trie = &(forest[i]);
-      const auto& hops = shapeify(trie, hopCache);
+
+      std::map<size_t, EdgeListHops> hops;
+
+      if (_motCfg.routingOpts.relationsMode == "fallback") {
+        // pass 1: neutral routing without any relation-derived bias
+        router::RoutingOpts neutral = _motCfg.routingOpts;
+        neutral.lineUnmatchedPunishFact = 1;
+        neutral.lineNameFromUnmatchedPunishFact = 1;
+        neutral.lineNameToUnmatchedPunishFact = 1;
+        hops = shapeify(trie, hopCache, &neutral);
+
+        // evaluate leaves: straight-line hops or an average detour ratio
+        // above 3 mark the leaf as degraded
+        bool anyDegraded = false;
+        std::map<size_t, std::pair<size_t, double>> quality1;
+        for (const auto& hp : hops) {
+          auto q = hopQuality(hp.second);
+          quality1[hp.first] = q;
+          if (q.first > 0 ||
+              (!hp.second.empty() && q.second / hp.second.size() > 3.0)) {
+            anyDegraded = true;
+          }
+        }
+
+        // pass 2: re-route with validated relation bias active, keep only
+        // strictly improved leaves. A fresh hop cache is mandatory here:
+        // the cache keys edge pairs only, so reusing the pass-1 cache would
+        // return neutral routing costs and make this pass a no-op.
+        if (anyDegraded) {
+          HopCache pass2Cache;
+          auto hops2 = shapeify(trie, &pass2Cache, 0);
+          for (const auto& hp : hops) {
+            auto it2 = hops2.find(hp.first);
+            if (it2 == hops2.end()) continue;
+            auto q1 = quality1[hp.first];
+            auto q2 = hopQuality(it2->second);
+            if (q2 < q1) {
+              hops[hp.first] = it2->second;
+              _pass2Improved++;
+            }
+          }
+          _pass2Retried++;
+        }
+      } else {
+        hops = shapeify(trie, hopCache, 0);
+      }
 
       for (const auto& leaf : trie->getNdTrips()) {
         std::vector<float> distances;
@@ -1283,4 +1392,581 @@ double ShapeBuilder::emWeight(double mDist) const {
   }
 
   return mDist;
+}
+
+// _____________________________________________________________________________
+const TopoReplayValidator* ShapeBuilder::topoValidator() {
+  if (!_topoReplay) {
+    pfaedle::osm::BBoxIdx box(_cfg.boxPadding);
+    ShapeBuilder::getGtfsBox(_feed, _mots, _cfg.shapeTripId, _cfg.dropShapes,
+                             &box, _motCfg.osmBuildOpts.maxSpeed, 0,
+                             _cfg.verbosity);
+    _topoReplay.reset(new TopoReplayValidator(_g, _cfg.gridSize,
+                                              box.getFullBox()));
+  }
+  return _topoReplay.get();
+}
+
+// _____________________________________________________________________________
+const OsmFitValidator* ShapeBuilder::osmFitValidator() {
+  if (!_osmFit) {
+    pfaedle::osm::BBoxIdx box(_cfg.boxPadding);
+    ShapeBuilder::getGtfsBox(_feed, _mots, _cfg.shapeTripId, _cfg.dropShapes,
+                             &box, _motCfg.osmBuildOpts.maxSpeed, 0,
+                             _cfg.verbosity);
+    _osmFit.reset(new OsmFitValidator(_g, _cfg.gridSize, box.getFullBox()));
+  }
+  return _osmFit.get();
+}
+
+// _____________________________________________________________________________
+size_t ShapeBuilder::validateInputShapes() {
+  // collect shape ids referenced by trips of this mot
+  std::set<std::string> ids;
+  for (auto& t : _feed->getTrips()) {
+    if (t.getShape().empty()) continue;
+    if (t.getStopTimes().size() < 2) continue;
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
+      continue;
+    ids.insert(t.getShape());
+  }
+  if (ids.empty()) return 0;
+
+  // parse input shapes.txt geometry, only for referenced ids; rows are
+  // re-ordered by shape_pt_sequence as file order is not guaranteed
+  auto raw = pfaedle::gtfs::readInputShapeGeoms(_feed->getPath(), ids);
+
+  // validate each shape once against the OSM network
+  std::unordered_map<std::string, bool> fits;
+  const OsmFitValidator* val = osmFitValidator();
+  for (const auto& id : ids) {
+    auto it = raw.find(id);
+    if (it == raw.end() || it->second.size() < 2) {
+      // shapes without geometry cannot fit anything anymore; treat as
+      // passing to preserve legacy behavior for exotic cases
+      fits[id] = true;
+      continue;
+    }
+    auto& pts = it->second;
+    std::sort(pts.begin(), pts.end(),
+              [](const std::pair<uint32_t, pfaedle::router::refmatch::LatLng>& a,
+                 const std::pair<uint32_t, pfaedle::router::refmatch::LatLng>& b) {
+                return a.first < b.first;
+              });
+    std::vector<pfaedle::router::refmatch::LatLng> geom;
+    geom.reserve(pts.size());
+    for (const auto& pt : pts) geom.push_back(pt.second);
+
+    auto res = val->validate(geom, _cfg.osmFitMaxDist, _cfg.osmFitMinCoverage,
+                             _cfg.osmFitMaxGap);
+    fits[id] = res.passed;
+    if (!res.passed) {
+      LOG(INFO) << "Input shape " << id << " failed OSM-fit validation "
+                << "(coverage " << std::fixed << std::setprecision(2)
+                << res.coverage << ", max gap " << res.maxGapMeters
+                << " m), dropping it";
+    }
+  }
+
+  // drop failing shapes from their trips so they get re-matched
+  size_t dropped = 0;
+  for (auto& t : _feed->getTrips()) {
+    if (t.getShape().empty()) continue;
+    if (t.getStopTimes().size() < 2) continue;
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
+      continue;
+    auto it = fits.find(t.getShape());
+    if (it != fits.end() && !it->second) {
+      t.setShape("");
+      dropped++;
+    }
+  }
+  return dropped;
+}
+
+// _____________________________________________________________________________
+size_t ShapeBuilder::matchRefShapes() {
+  // normalized index of reference patterns for this mode's line normalizer
+  const auto& lnormzer = _motCfg.osmBuildOpts.lineNormzer;
+  std::unordered_map<std::string, std::vector<const pfaedle::gtfs::RefPattern*>> idx;
+  for (const auto& kv : _refShapes->patternsByName()) {
+    for (const auto& pat : kv.second) {
+      idx[lnormzer.norm(pat.rawShortName)].push_back(&pat);
+    }
+  }
+
+  // group this mode's unshaped trips into deduplicated stop-sequence
+  // patterns, keyed by normalized line name + ordered stop ids
+  struct BasePattern {
+    std::vector<pfaedle::router::refmatch::LatLng> coords;
+    std::vector<Trip*> trips;
+    std::string normName;
+  };
+  std::map<std::string, BasePattern> patterns;
+
+  for (auto& t : _feed->getTrips()) {
+    if (!t.getShape().empty()) continue;
+    if (t.getStopTimes().size() < 2) continue;
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
+      continue;
+
+    const auto& rAttrs = getRAttrs(&t);
+    std::string key = rAttrs.shortName + "|";
+    for (const auto& st : t.getStopTimes()) {
+      key += st.getStop()->getId();
+      key += ',';
+    }
+
+    auto& pat = patterns[key];
+    if (pat.trips.empty()) {
+      pat.normName = rAttrs.shortName;
+      for (const auto& st : t.getStopTimes()) {
+        pat.coords.push_back(
+            {st.getStop()->getLat(), st.getStop()->getLng()});
+      }
+    }
+    pat.trips.push_back(&t);
+  }
+
+  // match each pattern against reference candidates
+  for (auto& kv : patterns) {
+    BasePattern& pat = kv.second;
+    auto idxIt = idx.find(pat.normName);
+    if (idxIt == idx.end()) continue;
+
+    // pre-filter: first stop within PREFILTER_FIRST_STOP_M of one of the
+    // first 3 stops of the candidate (fast rejection of wrong directions)
+    std::vector<std::pair<const pfaedle::gtfs::RefPattern*, pfaedle::router::refmatch::MatchScore>>
+        scored;
+    for (const auto* cand : idxIt->second) {
+      bool plausible = false;
+      for (size_t k = 0; k < std::min<size_t>(3, cand->stopCoords.size());
+           k++) {
+        if (pfaedle::router::refmatch::distM(pat.coords[0], cand->stopCoords[k]) <=
+            pfaedle::gtfs::RefShapes::PREFILTER_FIRST_STOP_M) {
+          plausible = true;
+          break;
+        }
+      }
+      if (!plausible) continue;
+
+      auto sc = pfaedle::router::refmatch::matchScore(pat.coords, cand->stopCoords,
+                                     pfaedle::gtfs::RefShapes::STOP_MATCH_RADIUS_M,
+                                     pfaedle::gtfs::RefShapes::LOOKAHEAD_STOPS);
+      if (sc.matched >= pfaedle::gtfs::RefShapes::MIN_MATCHED_STOPS &&
+          sc.dice >= pfaedle::gtfs::RefShapes::MIN_DICE) {
+        scored.push_back({cand, sc});
+      }
+    }
+    if (scored.empty()) continue;
+
+    // source order is priority: lower source index wins; within a source,
+    // higher dice then lower average distance
+    typedef std::pair<const pfaedle::gtfs::RefPattern*, pfaedle::router::refmatch::MatchScore>
+        ScoredCand;
+    std::sort(scored.begin(), scored.end(),
+              [](const ScoredCand& a, const ScoredCand& b) {
+                if (a.first->sourceIndex != b.first->sourceIndex)
+                  return a.first->sourceIndex < b.first->sourceIndex;
+                if (fabs(a.second.dice - b.second.dice) > 1e-9)
+                  return a.second.dice > b.second.dice;
+                return a.second.avgDist < b.second.avgDist;
+              });
+
+    // validate candidates geometrically, then against the OSM network;
+    // at most MAX_CANDIDATES_TO_VALIDATE validations per source. Fit and
+    // topological validation results are memoized per shape: they are
+    // deterministic for the lifetime of the validators (one graph state),
+    // and the same shape is candidate of many patterns.
+    const pfaedle::gtfs::RefPattern* best = 0;
+    std::map<int, size_t> validationsPerSource;
+    for (const auto& c : scored) {
+      int src = c.first->sourceIndex;
+      if (validationsPerSource[src] >=
+          pfaedle::gtfs::RefShapes::MAX_CANDIDATES_TO_VALIDATE)
+        continue;
+      const auto* geom =
+          _refShapes->shapePoints(c.first->sourceIndex, c.first->shapeId);
+      if (!geom) continue;
+      validationsPerSource[src]++;
+
+      if (!pfaedle::router::refmatch::shapeCoversStops(
+              pat.coords, *geom, pfaedle::gtfs::RefShapes::SHAPE_VALIDATE_RADIUS_M)) {
+        _refRejectedGeom++;
+        continue;
+      }
+
+      const std::string shapeKey =
+          std::to_string(src) + ":" + c.first->shapeId;
+
+      // OSM is the geometric arbiter: a reference shape not fitting the
+      // current network is outdated and loses against OSM matching
+      bool fitPassed = false;
+      auto fitIt = _fitCache.find(shapeKey);
+      if (fitIt != _fitCache.end()) {
+        fitPassed = fitIt->second;
+      } else {
+        auto fit = osmFitValidator()->validate(*geom, _cfg.osmFitMaxDist,
+                                               _cfg.osmFitMinCoverage,
+                                               _cfg.osmFitMaxGap);
+        fitPassed = fit.passed;
+        _fitCache[shapeKey] = fitPassed;
+        if (!fitPassed) {
+          LOG(INFO) << "Reference shape " << c.first->shapeId
+                    << " (source " << src << ") failed OSM-fit (coverage "
+                    << std::fixed << std::setprecision(2) << fit.coverage
+                    << ", max gap " << fit.maxGapMeters << " m)";
+        }
+      }
+      if (!fitPassed) {
+        _refRejectedOsmfit++;
+        continue;
+      }
+
+      // topological arbiter: the shape must replay as a continuous legal
+      // path through the directed network. In dense channelized junctions
+      // a geometrically fitting shape can still describe impossible
+      // movements (removed roundabout circulation over connectors)
+      bool topoPassed = false;
+      auto topoIt = _topoCache.find(shapeKey);
+      if (topoIt != _topoCache.end()) {
+        topoPassed = topoIt->second;
+      } else {
+        auto topo = topoValidator()->validate(*geom, _cfg.osmFitMaxDist, 80.0,
+                                              _cfg.osmFitMinCoverage,
+                                              _cfg.osmFitMaxGap);
+        topoPassed = topo.passed;
+        _topoCache[shapeKey] = topoPassed;
+        if (topoPassed) {
+          LOG(INFO) << "Reference shape " << c.first->shapeId
+                    << " (source " << src << ") topo replay passed"
+                    << " (coverage " << std::fixed << std::setprecision(2)
+                    << topo.coverage << ", max gap " << topo.maxGapMeters
+                    << " m)";
+        } else {
+          LOG(INFO) << "Reference shape " << c.first->shapeId
+                    << " (source " << src << ") failed topological replay"
+                    << " (coverage " << std::fixed << std::setprecision(2)
+                    << topo.coverage << ", max gap " << topo.maxGapMeters
+                    << " m, candOk " << topo.candOk << ", distRej "
+                    << topo.distRej << ", bearingRej " << topo.bearingRej
+                    << ")";
+        }
+      }
+      if (!topoPassed) {
+        _refRejectedTopo++;
+        continue;
+      }
+
+      best = c.first;
+      break;
+    }
+    if (!best) continue;
+
+    const auto* geom = _refShapes->shapePoints(best->sourceIndex, best->shapeId);
+
+    // copy the shape into the feed (once), with cumulative metric distances
+    std::string outId =
+        "ref" + std::to_string(best->sourceIndex) + "_" + best->shapeId;
+    if (!_feed->getShapes().has(outId)) {
+      ad::cppgtfs::gtfs::Shape shp(outId);
+      double cum = 0;
+      for (size_t i = 0; i < geom->size(); i++) {
+        if (i > 0) cum += pfaedle::router::refmatch::distM((*geom)[i - 1], (*geom)[i]);
+        shp.addPoint(ad::cppgtfs::gtfs::ShapePoint(
+            (*geom)[i].first, (*geom)[i].second, cum, i));
+      }
+      std::lock_guard<std::mutex> guard(_shpMutex);
+      _feed->getShapes().add(shp);
+    }
+
+    // shape_dist_traveled by stop projection; identical for all trips of
+    // the pattern as they share the stop sequence
+    auto dists = pfaedle::router::refmatch::projectStopsOntoShape(pat.coords, *geom);
+    for (auto* t : pat.trips) {
+      if (dists.size() != t->getStopTimes().size()) continue;
+      size_t i = 0;
+      for (const auto& st : t->getStopTimes()) {
+        const_cast<StopTime<Stop>&>(st).setShapeDistanceTravelled(dists[i]);
+        i++;
+      }
+      t->setShape(outId);
+      _refMatchedTripSet.insert(t);
+      _refMatchedTrips++;
+      if (_cfg.refVerifyRouting) {
+        RefCand cand;
+        cand.shapeId = outId;
+        cand.pattern = best;
+        cand.dists.assign(dists.begin(), dists.end());
+        _refCandidates[t] = cand;
+      }
+    }
+  }
+
+  return _refMatchedTrips;
+}
+
+// _____________________________________________________________________________
+void ShapeBuilder::restoreRefShape(gtfs::Trip* t, const std::string& shapeId,
+                                   const pfaedle::gtfs::RefPattern* pat,
+                                   const std::vector<double>& dists) {
+  // the worker cleanup may have removed the reference shape from the feed
+  // when its last trip was re-routed; re-add it in that case
+  if (!_feed->getShapes().has(shapeId)) {
+    const auto* geom = _refShapes->shapePoints(pat->sourceIndex, pat->shapeId);
+    if (!geom) return;
+    ad::cppgtfs::gtfs::Shape shp(shapeId);
+    double cum = 0;
+    for (size_t i = 0; i < geom->size(); i++) {
+      if (i > 0) cum += pfaedle::router::refmatch::distM((*geom)[i - 1], (*geom)[i]);
+      shp.addPoint(ad::cppgtfs::gtfs::ShapePoint(
+          (*geom)[i].first, (*geom)[i].second, cum, i));
+    }
+    _feed->getShapes().add(shp);
+  }
+
+  t->setShape(shapeId);
+  size_t i = 0;
+  for (const auto& st : t->getStopTimes()) {
+    if (i >= dists.size()) break;
+    const_cast<StopTime<Stop>&>(st).setShapeDistanceTravelled(dists[i]);
+    i++;
+  }
+}
+
+// _____________________________________________________________________________
+void ShapeBuilder::verifyRefShapes() {
+  size_t rejected = 0;
+  size_t confirmed = 0;
+  size_t unrouted = 0;
+
+  for (const auto& kv : _refCandidates) {
+    gtfs::Trip* t = kv.first;
+    const RefCand& cand = kv.second;
+
+    // routing did not overwrite the reference shape (routing failure or
+    // exclusion): nothing to compare, the reference shape stands
+    if (t->getShape().empty() || t->getShape() == cand.shapeId) {
+      unrouted++;
+      continue;
+    }
+
+    // read the routed per-stop distances back from the stop times
+    std::vector<double> routedDists;
+    for (const auto& st : t->getStopTimes()) {
+      routedDists.push_back(st.getShapeDistanceTravelled());
+    }
+    if (routedDists.size() != cand.dists.size() || routedDists.size() < 2) {
+      restoreRefShape(t, cand.shapeId, cand.pattern, cand.dists);
+      confirmed++;
+      continue;
+    }
+
+    // compare hop lengths; a hop is only reliable evidence when the routed
+    // geometry is genuinely road-following — a routed length close to the
+    // crow-fly distance indicates a straight-line fallback, which says
+    // nothing about the reference shape
+    bool degraded = false;
+    const auto& stopTimes = t->getStopTimes();
+    for (size_t i = 0; i + 1 < cand.dists.size() && i + 1 < stopTimes.size();
+         i++) {
+      double refHop = cand.dists[i + 1] - cand.dists[i];
+      double routedHop = routedDists[i + 1] - routedDists[i];
+      if (refHop <= 0 || routedHop <= 0) continue;
+      const Stop* sa = stopTimes[i].getStop();
+      const Stop* sb = stopTimes[i + 1].getStop();
+      double crow = util::geo::haversine(sa->getLat(), sa->getLng(),
+                                         sb->getLat(), sb->getLng());
+      if (routedHop < crow * 1.1) continue;
+      if (refHop - routedHop >
+          std::max(_cfg.refVerifyMaxExcess, routedHop * _cfg.refVerifyMaxRatio)) {
+        degraded = true;
+        break;
+      }
+    }
+
+    if (degraded) {
+      // the network path is significantly shorter for the same stops: the
+      // reference shape describes an outdated movement — the routed
+      // geometry stays in place
+      rejected++;
+    } else {
+      restoreRefShape(t, cand.shapeId, cand.pattern, cand.dists);
+      confirmed++;
+    }
+  }
+
+  _refRejectedRouting = rejected;
+  if (rejected || confirmed)
+    LOG(INFO) << "Reference routing verification: " << rejected
+              << " trips reverted to network routing, " << confirmed
+              << " confirmed (" << unrouted << " not routed)";
+}
+
+// _____________________________________________________________________________
+size_t ShapeBuilder::validateRelations() {
+  if (_motCfg.routingOpts.relationsMode == "never") {
+    // relations are dropped unconditionally for this mode
+    size_t removed = 0;
+    for (auto* n : _g->getNds()) {
+      for (auto* e : n->getAdjListOut()) {
+        std::vector<const trgraph::TransitEdgeLine*> lines;
+        for (const auto* l : e->pl().getLines()) lines.push_back(l);
+        for (const auto* l : lines) e->pl().removeLine(l);
+        if (!lines.empty()) removed++;
+      }
+    }
+    if (removed)
+      LOG(INFO) << "relations_mode=never: dropped all line annotations ("
+                << removed << " edges affected)";
+    return 0;
+  }
+
+  // collect deduplicated GTFS stop position sequences per normalized line
+  // name — the ground truth a healthy relation must serve
+  std::unordered_map<std::string,
+                     std::vector<std::vector<pfaedle::router::refmatch::LatLng>>>
+      patternsByName;
+  std::set<std::string> seen;
+  for (auto& t : _feed->getTrips()) {
+    if (t.getStopTimes().size() < 2) continue;
+    if (!_mots.count(effectiveRouteType(t)) ||
+        !_motCfg.mots.count(effectiveRouteType(t)))
+      continue;
+
+    const auto& rAttrs = getRAttrs(&t);
+    std::string key = rAttrs.shortName + "|";
+    for (const auto& st : t.getStopTimes()) {
+      key += st.getStop()->getId();
+      key += ',';
+    }
+    if (!seen.insert(key).second) continue;
+
+    std::vector<pfaedle::router::refmatch::LatLng> coords;
+    for (const auto& st : t.getStopTimes()) {
+      coords.push_back({st.getStop()->getLat(), st.getStop()->getLng()});
+    }
+    patternsByName[rAttrs.shortName].push_back(std::move(coords));
+  }
+
+  // collect the network footprint of each relation line annotation
+  std::unordered_map<const trgraph::TransitEdgeLine*,
+                     std::vector<const trgraph::Edge*>>
+      footprints;
+  for (auto* n : _g->getNds()) {
+    for (auto* e : n->getAdjListOut()) {
+      for (const auto* l : e->pl().getLines()) {
+        footprints[l].push_back(e);
+      }
+    }
+  }
+  if (footprints.empty()) return 0;
+
+  // validate each line against the GTFS stop sequences of the same name;
+  // lines without GTFS evidence are kept as-is (nothing to judge them by).
+  // Coverage is evaluated per pattern variant and the best value is kept,
+  // so partial feeds and legitimate variants do not cause false rejection.
+  std::set<const trgraph::TransitEdgeLine*> invalid;
+  const double radiusM = _cfg.relationValidateRadius;
+
+  for (const auto& fp : footprints) {
+    const auto* line = fp.first;
+    if (line->shortName.empty()) continue;
+    auto patIt = patternsByName.find(line->shortName);
+    if (patIt == patternsByName.end()) continue;
+
+    // deduplicated geometry list + rough bounding box for fast rejection
+    std::vector<const LINE*> geoms;
+    {
+      std::set<const LINE*> seenGeom;
+      for (const auto* e : fp.second) {
+        const LINE* g = e->pl().getGeom();
+        if (g && g->size() > 1 && seenGeom.insert(g).second) geoms.push_back(g);
+      }
+    }
+    if (geoms.empty()) continue;
+
+    double bestCoverage = 0;
+    for (const auto& seq : patIt->second) {
+      size_t covered = 0;
+      for (const auto& stop : seq) {
+        bool hit = false;
+        for (const auto* g : geoms) {
+          // stop positions are lat/lng, geometries are POINT(x=lng,y=lat)
+          for (size_t i = 0; i + 1 < g->size(); i++) {
+            pfaedle::router::refmatch::LatLng a{(*g)[i].getY(),
+                                                (*g)[i].getX()};
+            pfaedle::router::refmatch::LatLng b{(*g)[i + 1].getY(),
+                                                (*g)[i + 1].getX()};
+            if (pfaedle::router::refmatch::pointSegDistM(stop, a, b) <=
+                radiusM) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit) break;
+        }
+        if (hit) covered++;
+      }
+      double cov = (covered * 1.0) / seq.size();
+      if (cov > bestCoverage) bestCoverage = cov;
+      if (bestCoverage >= _cfg.relationMinStopCoverage) break;
+    }
+
+    if (bestCoverage < _cfg.relationMinStopCoverage) {
+      invalid.insert(line);
+      LOG(INFO) << "Relation line '" << line->shortName << "' (" << line->fromStr
+                << " -> " << line->toStr << ") failed GTFS stop coherence "
+                << "(best coverage " << std::fixed << std::setprecision(2)
+                << bestCoverage << "), dropping its annotations";
+    }
+  }
+
+  if (invalid.empty()) return 0;
+
+  // drop invalid annotations from all edges (both directions)
+  size_t removedEdges = 0;
+  for (auto* n : _g->getNds()) {
+    for (auto* e : n->getAdjListOut()) {
+      bool touched = false;
+      for (const auto* l : invalid) {
+        // removal is a no-op when the line is not present
+        const auto& lines = e->pl().getLines();
+        if (std::find(lines.begin(), lines.end(), l) != lines.end()) {
+          e->pl().removeLine(l);
+          touched = true;
+        }
+      }
+      if (touched) removedEdges++;
+    }
+  }
+
+  return invalid.size();
+}
+
+// _____________________________________________________________________________
+std::pair<size_t, double> ShapeBuilder::hopQuality(const EdgeListHops& hops) {
+  // lower is better: straight-line hops dominate, then detour ratio.
+  // The detour of a hop is approximated as the summed edge lengths divided
+  // by the orthodromic stop distance, ignoring on-edge progress trims.
+  size_t straight = 0;
+  double detourSum = 0;
+  for (const auto& hop : hops) {
+    if (!hop.start || !hop.end) {
+      straight++;
+      continue;
+    }
+    double edgeLen = 0;
+    for (const auto* e : hop.edges) edgeLen += e->pl().getLength();
+    double direct =
+        util::geo::haversine(hop.pointStart.getY(), hop.pointStart.getX(),
+                             hop.pointEnd.getY(), hop.pointEnd.getX());
+    double ratio = direct > 1 ? edgeLen / direct : 1.0;
+    if (ratio > 1e6) ratio = 1e6;  // guard against degenerate hops
+    detourSum += ratio;
+  }
+  return {straight, detourSum};
 }

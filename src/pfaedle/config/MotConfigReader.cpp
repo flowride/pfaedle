@@ -422,6 +422,25 @@ void MotConfigReader::parse(const std::vector<std::string>& paths,
       // default already set above
     }
 
+    if (p.hasKey(secStr, "routing_relations_mode")) {
+      auto mode = p.getStr(secStr, "routing_relations_mode");
+      if (mode != "always" && mode != "fallback" && mode != "never") {
+        LOG(WARN) << "Unknown routing_relations_mode '" << mode
+                  << "', using 'always'";
+        mode = "always";
+      }
+      cfg.routingOpts.relationsMode = mode;
+    }
+
+    if (p.hasKey(secStr, "routing_fast_hops_sources")) {
+      int64_t val = p.getInt(secStr, "routing_fast_hops_sources");
+      if (val < 1) {
+        LOG(WARN) << "routing_fast_hops_sources must be >= 1, using 1";
+        val = 1;
+      }
+      cfg.routingOpts.fastHopsNumSources = static_cast<size_t>(val);
+    }
+
     // store this at two places, as we are writing the punishment into the graph
     cfg.osmBuildOpts.noLinesPunishFact = cfg.routingOpts.noLinesPunishFact;
 

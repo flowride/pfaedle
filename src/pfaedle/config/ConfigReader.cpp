@@ -118,6 +118,22 @@ void ConfigReader::help(const char* bin) {
       << "Disable hop cache \n"
       << std::setw(35) << "  --stats"
       << "write stats to stats.json\n"
+      << std::setw(35) << "  --stats-json arg"
+      << "write machine-readable stats to <arg>\n"
+      << std::setw(35) << "  --ref-shapes arg"
+      << "reference GTFS feed (zip or dir) whose shapes\n"
+      << std::setw(35) << " "
+      << "  are used with priority if they fit the OSM\n"
+      << std::setw(35) << " "
+      << "  network; repeatable, first match wins\n"
+      << std::setw(35) << "  --simplify-tolerance arg (=3)"
+      << "Douglas-Peucker tolerance in meters\n"
+      << std::setw(35) << " "
+      << "  applied to written shapes, 0 disables\n"
+      << std::setw(35) << "  --no-input-shape-validation"
+      << "disable OSM-fit validation of shapes\n"
+      << std::setw(35) << " "
+      << "  already present in the input feed\n"
       << std::setw(35) << "  -W [ --warn ]"
       << "enable verbose warning messages\n"
       << std::setw(35) << "  -P"
@@ -156,6 +172,11 @@ void ConfigReader::read(Config* cfg, int argc, char** argv) {
                          {"gaussian-noise", required_argument, 0, 16},
                          {"warn", no_argument, 0, 'W'},
                          {"keep-additional-gtfs-fields", no_argument, 0, 'F'},
+                         {"ref-shapes", required_argument, 0, 17},
+                         {"simplify-tolerance", required_argument, 0, 18},
+                         {"stats-json", required_argument, 0, 19},
+                         {"no-input-shape-validation", no_argument, 0, 20},
+                         {"no-ref-verify", no_argument, 0, 21},
                          {0, 0, 0, 0}};
 
   int c;
@@ -239,6 +260,22 @@ void ConfigReader::read(Config* cfg, int argc, char** argv) {
         break;
       case 'F':
         cfg->parseAdditionalGTFSFields = true;
+        break;
+      case 17:
+        cfg->refShapePaths.push_back(optarg);
+        break;
+      case 18:
+        cfg->simplifyTolerance = atof(optarg);
+        break;
+      case 19:
+        cfg->statsJsonPath = optarg;
+        cfg->writeStats = true;
+        break;
+      case 20:
+        cfg->validateInputShapes = false;
+        break;
+      case 21:
+        cfg->refVerifyRouting = false;
         break;
       case 'v':
         std::cout << "pfaedle " << VERSION_FULL << std::endl;
