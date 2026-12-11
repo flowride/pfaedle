@@ -75,6 +75,14 @@ std::string ShapeContainer<T>::add(const ad::cppgtfs::gtfs::Shape& s) {
   size_t size = s.getPoints().size();
   _ids.insert(s.getId());
 
+  // storage is append-only and removal does not retract written bytes, so
+  // re-adding a previously removed shape (reference shapes restored after
+  // worker cleanup) must not write its points again: the original emission
+  // is still in storage and is picked up again through the id's renewed
+  // presence in _ids
+  if (_writtenIds.count(s.getId())) return s.getId();
+  _writtenIds.insert(s.getId());
+
   _writeBuffer << s.getId();
   _writeBuffer.put(' ');
   _writeBuffer.write(reinterpret_cast<const char*>(&size), sizeof(size));

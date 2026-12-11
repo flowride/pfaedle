@@ -56,6 +56,12 @@ class ShapeContainer {
 
  private:
   std::set<std::string> _ids;
+  // ids whose points have already been written to the append-only storage,
+  // including ids since removed from _ids: shapes removed and later re-added
+  // (reference shapes restored after worker cleanup) must not be written a
+  // second time, otherwise the emitted shapes.txt contains duplicate
+  // (shape_id, shape_pt_sequence) rows
+  std::set<std::string> _writtenIds;
   std::fstream _storage;
   size_t _ptr;
   size_t _max;
