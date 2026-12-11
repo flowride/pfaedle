@@ -17,10 +17,12 @@ namespace pfaedle {
 namespace gtfs {
 
 // Douglas-Peucker simplification of a single shape's point sequence.
-// Points must be in sequence order. Per-point attributes (travelDist, seq)
-// of surviving points are preserved unchanged, exactly like the legacy
-// JS sidecar which dropped rows wholesale. First and last points are
-// always kept. A tolerance <= 0 leaves the sequence untouched.
+// Points must be in sequence order. The travelDist attribute of surviving
+// points is preserved unchanged; shape_pt_sequence values are renumbered
+// contiguously from 1 over the survivors (like the legacy JS sidecar did),
+// so written shapes always carry dense 1-based sequences regardless of how
+// many points were dropped. First and last points are always kept.
+// A tolerance <= 0 leaves the sequence untouched.
 inline void simplifyShapePoints(
     std::vector<ad::cppgtfs::gtfs::flat::ShapePoint>* pts,
     double toleranceMeters) {
@@ -95,7 +97,10 @@ inline void simplifyShapePoints(
   std::vector<ad::cppgtfs::gtfs::flat::ShapePoint> out;
   out.reserve(n);
   for (size_t i = 0; i < n; i++) {
-    if (keep[i]) out.push_back((*pts)[i]);
+    if (!keep[i]) continue;
+    ad::cppgtfs::gtfs::flat::ShapePoint pt = (*pts)[i];
+    pt.seq = static_cast<uint32_t>(out.size()) + 1;
+    out.push_back(pt);
   }
   pts->swap(out);
 }
